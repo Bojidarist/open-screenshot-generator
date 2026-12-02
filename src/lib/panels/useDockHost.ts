@@ -171,6 +171,12 @@ export function useDockHost(options: DockHostOptions): DockHost {
       case 'translateElement':
         h.onTranslateElement(intent.elementId);
         break;
+      case 'captureScreenshot':
+        h.onCaptureScreenshot(intent.elementId);
+        break;
+      case 'removeImageBackground':
+        h.onRemoveImageBackground(intent.elementId);
+        break;
       case 'updateArtboardDetails': {
         // The board travels without its elements or its override map (see
         // slimArtboard), so neither key may ever come back: writing the elided
@@ -242,6 +248,9 @@ export function useDockHost(options: DockHostOptions): DockHost {
       case 'renameGroup':
         h.onRenameGroup(intent.groupId, intent.newName);
         break;
+      case 'setLayersHidden':
+        h.onSetLayersHidden(intent.elementIds, intent.hidden);
+        break;
       case 'dropLayer':
         h.onDropLayer(intent.elementId, intent.anchorId, intent.side, intent.groupId);
         break;
@@ -286,9 +295,6 @@ export function useDockHost(options: DockHostOptions): DockHost {
         break;
       case 'agentSetCodexEffort':
         h.onAgentSetCodexEffort(intent.effort);
-        break;
-      case 'agentHide':
-        h.onAgentHide();
         break;
       case 'agentOpenChat':
         h.onAgentOpenChat(intent.chatId);

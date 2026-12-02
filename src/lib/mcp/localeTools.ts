@@ -30,7 +30,15 @@ import {
   seedBaseLocale,
   setLocalization,
 } from '@/lib/i18n/localization';
-import { ALWAYS_LOCAL_KEYS, attachProperty, isDetachableKey } from '@/lib/i18n/project';
+import {
+  ALWAYS_LOCAL_KEYS,
+  MEDIA_DETAILS,
+  attachProperty,
+  isDetachableKey,
+  resolveElementForLocale,
+  withLanguageMedia,
+  withoutLanguageMedia,
+} from '@/lib/i18n/project';
 import { applyLocaleTextWrites, labelFor, type LocaleTextWrite } from '@/lib/i18n/translationCsv';
 import type {
   ArtboardElement,
@@ -111,8 +119,10 @@ export interface McpSupportedLocale {
   name: string;
   nativeName: string;
   /**
-   * A machine engine can draft this language. False means the strings have to
-   * be written (which an MCP client can do itself through set_localized_texts).
+   * An engine can draft this language: any language once the user has an AI
+   * of their own set up, else the ones the app's free translator has. False
+   * means the strings have to be written (which an MCP client can do itself
+   * through set_localized_texts).
    */
   machineTranslation: boolean;
   /** The code App Store Connect files this language under. Absent: no listing. */
@@ -148,8 +158,12 @@ export function resolveCatalogLocale(requested: string): string | null {
   return byName ? byName.code : null;
 }
 
-/** The language catalog, optionally filtered by code, English name or native name. */
-export function listSupportedLocales(query?: string): McpSupportedLocale[] {
+/**
+ * The language catalog, optionally filtered by code, English name or native
+ * name. `anyLanguage` says an AI of the user's own translates, which takes
+ * every language.
+ */
+export function listSupportedLocales(query?: string, options: { anyLanguage?: boolean } = {}): McpSupportedLocale[] {
   const needle = (query ?? '').trim().toLowerCase();
   return LOCALES.filter(
     (def) =>
@@ -161,7 +175,7 @@ export function listSupportedLocales(query?: string): McpSupportedLocale[] {
     code: def.code,
     name: def.name,
     nativeName: def.nativeName,
-    machineTranslation: !!def.translateCode,
+    machineTranslation: !!options.anyLanguage || !!def.translateCode,
     appStoreLocale: def.appleLocale,
     playLanguage: def.playLanguage,
     rtl: def.rtl,
@@ -735,6 +749,38 @@ export function applyLocaleOverride(
     applied.push(key);
   }
 
+  // A screenshot or recording of this language's own keeps what describes it,
+  // the way the canvas keeps it (unprojectElement). New media takes each
+  // detail given with it (set_locale_override reads them off the stored file),
+  // and nothing else: the shown values were the last clip's, and kept they gave
+  // a new recording the old one's length and trim. Taken back, the details go
+  // with it, but only from a language that had media of its own: one showing
+  // the English recording keeps the trim and sound it set for itself.
+  for (const [media] of Object.entries(MEDIA_DETAILS) as [keyof typeof MEDIA_DETAILS, readonly string[]][]) {
+    if (input.props[media] === undefined || !ACCEPTED_BY[media](element)) continue;
+    const had = (current as Record<string, unknown> | undefined)?.[media];
+    const now = (next as Record<string, unknown>)[media];
+    if (now === undefined) {
+      if (had !== undefined) next = withoutLanguageMedia({ ...next, [media]: had }, media) ?? {};
+      continue;
+    }
+    // The same media again: what it holds stays as it is.
+    if (now === had) continue;
+    const given: Record<string, unknown> = {};
+    for (const key of MEDIA_DETAILS[media]) {
+      const value = input.props[key];
+      if (value !== undefined) given[key] = value;
+    }
+    // A new recording plays sound the way the frame's own upload decides
+    // (uploadKeepsAudio in video/recordingAudio.ts): as the frame was set to,
+    // else silent where it replaces a recording and with sound where it is the first.
+    if (media === 'mediaId' && given.keepAudio === undefined) {
+      const shown = resolveElementForLocale(element, current, undefined) as unknown as { keepAudio?: boolean; mediaId?: string; videoSrc?: string };
+      given.keepAudio = shown.keepAudio !== undefined ? shown.keepAudio : shown.mediaId || shown.videoSrc ? undefined : true;
+    }
+    next = withLanguageMedia(next, media, String(now), given);
+  }
+
   const empty = isOverrideEmpty(next);
   if (!empty) {
     next.origin = 'manual';
@@ -881,6 +927,15 @@ export function resetLocaleOverrides(
       let edited: ElementLocaleOverride = { ...override };
       let touched = false;
       for (const key of fields) {
+        // A language's own screenshot or recording goes back with what described
+        // it. One that showed the base media all along keeps its own edits.
+        if (key === 'screenshotSrc' || key === 'mediaId') {
+          if ((edited as Record<string, unknown>)[key] === undefined) continue;
+          edited = withoutLanguageMedia(edited, key) ?? {};
+          touched = true;
+          droppedFields++;
+          continue;
+        }
         if (ALWAYS_LOCAL.has(key) || key === 'hidden' || key === 'fontFamily') {
           if ((edited as Record<string, unknown>)[key] === undefined) continue;
           delete (edited as Record<string, unknown>)[key];

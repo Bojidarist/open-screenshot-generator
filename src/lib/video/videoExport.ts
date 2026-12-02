@@ -28,6 +28,7 @@ import { assetIdFromRef, getMediaAsset, getMediaUrl, isAssetRef } from '@/lib/me
 import { artboardBackgroundImageBox, normalizeGradient } from '@/lib/artboardBackground';
 import { imageTint } from '@/lib/elementStyle';
 import { withBasePath } from '@/lib/basePath';
+import { loadTemplatePicture } from '@/lib/templatePictures';
 import { animationStateAt, animationEndTime, slideDistanceFor } from './animation';
 import { drawGesture, gesturePhaseAt, gestureEndTime } from './gestures';
 import { audioClipRange } from './audio';
@@ -188,15 +189,9 @@ async function loadPosterImage(posterSrc: string): Promise<HTMLImageElement | nu
   if (isAssetRef(posterSrc)) url = await getMediaUrl(assetIdFromRef(posterSrc));
   else if (!/^(data:|blob:|https?:)/.test(posterSrc)) url = withBasePath(posterSrc);
   if (!url) return null;
-  try {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.src = url;
-    await img.decode();
-    return img;
-  } catch {
-    return null;
-  }
+  // A template picture that can't load stops the export (MissingPicturesError)
+  // rather than leave the picture out; anything else degrades as before.
+  return loadTemplatePicture(url);
 }
 
 // ---------------------------------------------------------------------------
@@ -905,13 +900,16 @@ export async function exportArtboardVideo(
     // Decoded once for the whole export: drawArtboardBackground runs per frame,
     // and an asset:<id> is a Dexie read. Inside the try because the media read
     // can reject, and the finally below is what takes the 3D renderers back out
-    // of supersampled mode. A failure degrades to the board's ground colour.
+    // of supersampled mode. A failure degrades to the board's ground colour,
+    // except a template picture that can't load, which stops the export.
     if (!settings.rawRecordingOnly && artboard.backgroundImage) {
       backgroundImage = await loadPosterImage(artboard.backgroundImage);
     }
     if (settings.rawRecordingOnly) {
       // First recording only, full-bleed. Guideline-2.3.4-safe output.
       for (const el of artboard.elements) {
+        // A recording hidden in the Layers panel is not the one to export.
+        if (el.hidden) continue;
         if (el.type === 'video' && (el.mediaId || el.videoSrc)) {
           const source = await loadVideoSource(el, el.trimStart, el.trimEnd);
           if (source) {
@@ -941,7 +939,7 @@ export async function exportArtboardVideo(
         // No capture yet. Stand the mockup's poster in for it so the overlays
         // can be proofed in the shape the store cut will actually take.
         for (const el of artboard.elements) {
-          if (el.type !== 'video-device' || !el.posterSrc) continue;
+          if (el.hidden || el.type !== 'video-device' || !el.posterSrc) continue;
           const image = await loadPosterImage(el.posterSrc);
           if (!image) continue;
           layers.push({
@@ -969,6 +967,7 @@ export async function exportArtboardVideo(
         // capture" and get it rejected.
         for (const el of artboard.elements) {
           throwIfAborted(signal);
+          if (el.hidden) continue;
           if (el.type === 'gesture') {
             layers.push({ kind: 'gesture', el });
             continue;

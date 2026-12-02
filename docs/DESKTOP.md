@@ -21,6 +21,7 @@ The rest of this page is for people building or changing the desktop app. It use
 | `public/splash.html` | The splash screen itself: one self-contained file, no network and no IPC |
 | `src-tauri/src/web_session.rs` | Embedded-webview assistant sessions ("the chromium part"): open/drive/relay the provider windows |
 | `src-tauri/assistant/agent.js` | Built bundle of `src/lib/ai/webAssistantAgent.ts`, injected into the provider windows (run `build:assistant-agent`) |
+| `src-tauri/growth-browser/driver.js` | Built bundle of `src/lib/growth/setup/driver.ts`, injected into the Growth browser beside Ask AI (run `build:growth-browser`, which `build:assistant-agent` also runs) |
 | `src-tauri/src/claude_code.rs` | The Claude Code agent: finds the `claude` CLI, runs it headless on the user's Claude plan, relays its output to the editor window |
 | `src/lib/claudeCode/` | The agent's session store, stream reducer and brief; the Agent tab in the dock renders from it |
 | `src-tauri/src/codex.rs` | The Codex agent: finds the `codex` CLI, runs `codex app-server` in a Codex home of its own on the user's ChatGPT plan, speaks its protocol and relays the conversation to the editor window |
@@ -40,7 +41,8 @@ The rest of this page is for people building or changing the desktop app. It use
 - Node 20+, `npm ci`
 - Rust stable (`winget install Rustlang.Rustup` on Windows, `rustup` on macOS)
 - Windows: Visual Studio 2022 with the "Desktop development with C++" workload
-- macOS: Xcode command line tools. For universal builds also run
+- macOS: Xcode command line tools. To build for the other chip, or the
+  universal app the Mac App Store gets, also run
   `rustup target add aarch64-apple-darwin x86_64-apple-darwin`
   (rustup installs only the host target by default)
 
@@ -58,6 +60,80 @@ Build artifacts land in `src-tauri/target/release/bundle/`:
 
 Both installers are immediately usable for direct distribution (download from a
 website, GitHub Releases, etc.). Store submission needs signing, below.
+
+A plain `tauri:build` makes the app for this Mac's own chip. To make the other
+one, pass its target. Its bundles land in `src-tauri/target/<target>/release/bundle/`:
+
+```sh
+npm run tauri:build -- --target x86_64-apple-darwin    # Intel
+npm run tauri:build -- --target aarch64-apple-darwin   # Apple chip
+```
+
+The release workflow builds one Mac app per chip, published as
+`Open.Screenshot.Generator_<version>_macos_apple-silicon.dmg` and
+`..._macos_intel.dmg`, rather than one universal app. A universal app holds the
+program once per chip, and the editor and its pictures are built into the
+program, so it is twice the download. The Mac App Store build stays universal.
+
+Every Mac build is signed ad hoc (`signingIdentity: "-"` in
+`src-tauri/tauri.conf.json`), with hardened runtime off, so the app runs the
+same as an unsigned one. Without it, an Apple silicon app carries only the
+signature the linker gives every arm64 program, which covers no resources:
+macOS then calls a downloaded copy "damaged" and offers no way to open it. The
+Mac App Store build signs with its own identity (`APPLE_SIGNING_IDENTITY`
+overrides the config) and keeps hardened runtime on in
+`tauri.appstore.conf.json`.
+
+### Template pictures come from the web
+
+The desktop build carries everything the web editor has except the template
+pictures, the pictures under `public/data/projects`, which are most of its
+size. `scripts/desktop-files.mjs` copies `out/` to `out-desktop/` without them
+and lists them in `web-files.json`, and Tauri builds the app from
+`out-desktop/`. When the page asks for one of those pictures, the same way the
+web editor asks its server, `src-tauri/src/web_files.rs` answers with the copy
+kept in the app's local data folder (`web-files/` in
+`~/Library/Application Support/<identifier>` on a Mac,
+`%LOCALAPPDATA%\<identifier>` on Windows), or downloads it from
+editor.openscrgen.app first. Overlapping requests share a download and its
+failure. If the app cannot write to its cache, it can still serve the picture,
+but another request has to download it again. The build
+records each picture's sha256 in `web-files.json`, and a download or a kept
+copy counts only when it is exactly those bytes, so a damaged file is
+downloaded again. The downloads run on Tauri's background threads, never the
+window's.
+
+Offline, a picture that was never downloaded is missing, as it is on the web.
+Three things keep that from spoiling an export (`src/lib/templatePictures.ts`):
+
+- Every capture waits for the artboard's pictures, so a phone screen that is
+  still downloading isn't saved empty. That includes the lazy pictures of an
+  artboard off screen, which it asks for, and each 3D device, whose renderer
+  has to start first. The app waits up to 60 seconds. If a template picture
+  fails or a 3D device never starts, it skips that artboard and asks the user
+  to check the connection. In a batch PNG export, the other artboards can
+  still finish. Video export also checks the artboard's background.
+- A picture that failed is asked for again when the app is back online or
+  comes to the front, and before every capture, so reconnecting fixes the
+  canvas and the export without a reload. The html-to-image patch also lets
+  the rasterizer retry a failed fetch on the next export. When it copies a
+  3D device's `<canvas>`, a timer lets the capture finish even if a covered
+  or minimized window receives no animation frames. Installation, `npm run dev` and
+  `npm run build` all apply the patches and check the installed files against
+  the Git hashes in the patches. If a file differs, `npm ci` restores it.
+  `scripts/patches-cache.mjs` clears `.next/cache/webpack` when those files
+  change.
+- Once per launch, about ten seconds after start, the app downloads the
+  template pictures that saved projects use. A project made in a version that
+  carried every picture therefore keeps working offline after the update, as
+  long as the updated app has been opened online once. Opened offline before
+  that, its template pictures are missing until it goes online.
+
+Set `OSG_WEB_FILES_URL` to point a build at another copy of the site, such as
+a local server over `out/`. A template picture that has shipped is never
+renamed, deleted or edited in place, because older versions of the app still
+ask for it by name and a kept copy is never refreshed (`.agents/AGENTS.md`,
+rule 89).
 
 Do NOT set `NEXT_PUBLIC_BASE_PATH` when building for desktop. That variable is
 only for the GitHub Pages deploy; with it set, every asset in the bundle 404s.
@@ -109,22 +185,31 @@ tag. Go to **Actions > Release desktop app (Tauri) > Run workflow** and pick:
 | `bump` | `patch` (default), `minor` or `major`, applied to the current version |
 | `version` | An exact version, e.g. `1.2.0`. Overrides `bump` when set. |
 | `dry_run` | Build the installers and attach them to the run as artifacts. No version bump, no tag, no release. |
-| `microsoft_store` | Also pack the Windows exe as an MSIX and submit it to the Microsoft Store. With `dry_run` the MSIX is attached to the run and not submitted. Needs version 1.0.0 or later and the setup in [Publishing from GitHub Actions](#publishing-from-github-actions). |
-| `update_channel`, `update_rollout`, `update_notes`, `update_critical` | How the release reaches copies already installed, through our update server. Only when in-app updates are set up; see [UPDATES.md](UPDATES.md#releasing). |
 
 A real run bumps the four files, commits that as `release: v<version>` on the
 default branch, tags it, builds Windows, macOS and Linux, and publishes a
 GitHub release with the installers attached. Use `dry_run` first when you have
 changed anything that could affect the build.
 
+The release page's text comes from
+[.github/release-notes.md](../.github/release-notes.md): a table of which file
+fits which computer, the other ways to get the app, and how to get past the
+first launch warnings. The workflow fills in the version, so every file name
+and link is exact, and puts the filled in notes on the run's summary page, so a
+dry run shows them first. If the build's file names change, change them there
+too.
+
+The Microsoft Store has its own workflow, **Microsoft Store (Windows)**. See
+[Publishing from GitHub Actions](#publishing-from-github-actions).
+
 The bundles are unsigned, so users get a SmartScreen or Gatekeeper prompt on
 first launch (the release notes tell them how to get past it). See the store
 sections below for signing.
 
 Installed copies update themselves from our own update server, once that is
-set up: every release signs its update payloads, publishes them to the server
-after all three platforms built, and the app offers a restart into the new
-version. The portable zip only links to the download, and the two store
+set up: every release signs its update payloads and attaches them to the
+release, **Desktop updates** with `publish` sends a release to the server, and
+the app offers a restart into the new version. The portable zip only links to the download, and the two store
 builds leave updating to their store. [UPDATES.md](UPDATES.md) covers the
 setup, staged rollouts and pausing a bad release.
 
@@ -176,7 +261,7 @@ Installer, "Windows 11 SDK").
 4. Upload that file on the submission's Packages page. In the Store listing,
    upload `src-tauri/msix/listing/app-tile-icon-300x300.png` as the "1:1 App
    tile icon". The Store shows it in place of the package's StoreLogo.
-5. For an update, release a new version with `microsoft_store` ticked (see
+5. For an update, run **Microsoft Store (Windows)** from the Actions tab (see
    [Publishing from GitHub Actions](#publishing-from-github-actions)), or run
    `npm run tauri:msix` again and upload the new package by hand. Each upload
    needs a higher version than the last.
@@ -211,19 +296,31 @@ October 2026 (policy 10.6.3).
 
 ### Publishing from GitHub Actions
 
-Once the app is live in the Store, a release can submit its update: tick
-`microsoft_store` when you run **Release desktop app (Tauri)**. The Windows
-leg packs the MSIX with `msix-pack.mjs` and attaches it to the run, then the
-`microsoft-store` job submits it with Microsoft's
+Once the app is live in the Store, send it an update with **Actions >
+Microsoft Store (Windows) > Run workflow**. It builds only the Windows exe,
+packs it with `msix-pack.mjs`, attaches the MSIX to the run, and the `submit`
+job sends it with Microsoft's
 [Store Developer CLI](https://learn.microsoft.com/windows/apps/publish/msstore-dev-cli/overview)
 (`msstore publish`). That job copies the last published submission, swaps in
 the new package, keeps the listing, and sends it to certification. It waits
 only until Partner Center accepts the submission, a few minutes, and
-certification carries on in Partner Center for up to a few days.
+certification carries on in Partner Center for up to a few days. The run makes
+no GitHub release and doesn't touch the update server or the other platforms.
+
+| Input | Effect |
+| --- | --- |
+| `version_change` | `none` (default) sends the version that is in the repo now. `patch`, `minor` or `major` raises it first. Pick one only when the Store already has the current version, because every package needs a higher version than the last. |
+| `version` | An exact version, e.g. `1.2.0`. Replaces `version_change` when set. |
+| `dry_run` | Build the MSIX and attach it to the run as `microsoft-store-msix`, without sending it. |
+
+A raised version is committed to the branch as `store: v<version> sent to the
+Microsoft Store`, and only after the Store accepts the submission. It gets no
+tag or GitHub release. The next desktop release continues from that version,
+so it never reuses a number the Store already has.
 
 `msstore publish` deletes any draft submission you have open in Partner Center
 and starts again from the last published one. Finish or discard a draft before
-you run a Store release.
+you run it.
 
 **One-time setup**
 
@@ -252,27 +349,27 @@ you run a Store release.
 
 5. Under Settings, then Secrets and variables, then Actions, add a repository
    **variable** `MSSTORE_PRODUCT_ID`: the Store ID on the app's Product
-   identity page (it starts with 9). The release workflow checks it before it
-   tags anything, so it has to be a repository variable, not an environment
-   one.
+   identity page (it starts with 9). The workflow's first job checks it before
+   anything is built, so it has to be a repository variable, not an
+   environment one.
 
-Entra client secrets expire (24 months at most). When the `microsoft-store` job
-fails at "Sign in to Partner Center", create a new secret and replace
+Entra client secrets expire (24 months at most). When the `submit` job fails at
+"Sign in to Partner Center", create a new secret and replace
 `MSSTORE_CLIENT_SECRET`.
 
 **The first submission is made by hand.** The Store API only updates an app
 that has been published once, and the first submission also needs the listing
-and the age rating questionnaire, which the release workflow does not fill in.
+and the age rating questionnaire, which the workflow does not fill in.
 
-1. Release 1.0.0 or later with `microsoft_store` left off.
-2. Run the workflow again with `dry_run` and `microsoft_store` ticked. A dry
-   run packs the version already in the repo, so this gives you the released
-   version's MSIX as the `microsoft-store-msix` artifact.
+1. Release 1.0.0 or later with **Release desktop app (Tauri)**.
+2. Run **Microsoft Store (Windows)** with `dry_run` ticked. That gives you the
+   MSIX as the `microsoft-store-msix` artifact.
 3. Upload it on the submission's Packages page, complete the listing (with
    `src-tauri/msix/listing/app-tile-icon-300x300.png` as the 1:1 App tile
    icon), and submit.
 
-From the next release on, tick `microsoft_store` and the workflow submits it.
+After that, run **Microsoft Store (Windows)** without `dry_run` and it submits
+the package itself.
 
 ### Tiles and icons
 
@@ -382,6 +479,12 @@ membership (99 USD/year) and a Mac (or the macOS CI job) to build and sign.
    or pass its path with `--p8-file-path`. Do not commit the key. Once Apple
    processes the build, select it in the version draft and complete the remaining
    listing and compliance requirements before submitting for review.
+
+Steps 4 to 6 are scripted in
+[.claude/skills/mac-app-store-build/build.mjs](../.claude/skills/mac-app-store-build/SKILL.md).
+It builds a clean checkout of one commit, takes the next build number from App
+Store Connect, and validates the package. It uploads only when you pass `--upload`.
+Run it with `--check` first.
 
 For distribution OUTSIDE the Mac App Store (direct .dmg download), use a
 "Developer ID Application" certificate instead, skip the sandbox overlay, and
@@ -769,8 +872,11 @@ environment the agent gets, so the tab reports the login the agent will actually
 use ("Uses your Claude Max plan"). A build without `auth status` leaves the login
 unknown rather than signed out. The Mac App Store build is sandboxed
 (`APP_SANDBOX_CONTAINER_ID`) and a child process inherits the sandbox, so it
-could read neither `~/.local/bin` nor the login in `~/.claude`: detection reports
-it unavailable and a start is refused.
+could read neither `~/.local/bin` nor the login in `~/.claude`. That build starts
+every program through the helper script the user saves once (below, "Programs
+outside the App Store sandbox"); until it is saved, detection reports
+`unavailable: "helper-missing"` (or `"helper-outdated"`) and a start is refused
+with a sentence that says to add it.
 
 **Launching it.** The flags are fixed in Rust. The page supplies only the model,
 the conversation to resume and the paths of the chat's code folders, all
@@ -1027,6 +1133,59 @@ scratch `CARGO_TARGET_DIR` so a running `tauri dev` is not disturbed. A name
 filter runs only the tests whose path holds it, so `cargo test claude_code`
 misses nearly all of `code_folders.rs`.
 
+### Programs outside the App Store sandbox
+
+[outside.rs](../src-tauri/src/outside.rs). The Mac App Store build can't start
+Claude Code or Codex itself: a sandboxed app's child stays in the sandbox. macOS
+runs a script the user saved in the app's own folder,
+`~/Library/Application Scripts/<bundle id>/`, outside the sandbox
+(`NSUserUnixTask`), and the app can read that folder but not write it. So the
+agent card ("Let this app start Claude Code") offers "Add the helper", which opens a save dialog on that folder with
+the name `Open Screenshot Generator helper.sh` filled in (`abs_add_app_store_helper`);
+the dialog's grant lets the app write [helper.sh](../src-tauri/app-store-helper/helper.sh)
+there and make it runnable. A save anywhere else, or under another name, is refused.
+
+From then on `outside::spawn` starts every program the agents need through
+`helper.sh run <folder> -- <program> <args>`: the agents, `--version` and
+`auth status`, the login shell's PATH, the folder look and the Codex probe.
+The environment changes travel on the script's stdin, one line each, ended by an
+empty line, so Codex's MCP token never shows in a process list; the script
+prints its pid on stderr and `exec`s the program, which keeps that pid and leads
+a process group. A stop is `helper.sh signal <TERM|KILL> <pid or -group>`,
+since the sandbox gets EPERM signalling a process outside it. Elsewhere, and in
+the GitHub build, `outside::spawn` is `Command::spawn`.
+
+A code folder is the sandbox's to read only in the session it was picked in
+(the dialog's grant ends with the app; validating it later needs only its
+metadata, which the sandbox may read). After that the app's own reads of it go
+through the helper too: the agent's picture import (`outside::read_file`,
+`/bin/cat`) and the folder map in the prompt (`outside::tree`, one `find` that
+leaves out dot names and the deny list's names, folders then files). Without the
+map the agent was told the folder was empty and took 52 s on a question it
+answers in 4 s with it; a 60,805-file project with `node_modules` and `Pods`
+mapped in 234 ms. The listing gets twice the walk's time; one that runs past it
+keeps what it read and the map marks it cut (`(more not listed)`), and one that
+gives nothing marks the map incomplete rather than empty.
+
+Until the helper is saved, detection answers "helper-missing" after a file
+check, and that answer is never reused (`isFresh` in the agent store,
+`detectAgentWriters` in agentPrompt.ts, `refreshGrowthAi`): one helper serves
+both CLIs, so saving it from the Claude Code card must also clear Codex's card
+at its next look. A look at one CLI that finds the helper in place looks at the
+other again when the newest answer for it still says the helper is missing
+(`lookAgainAfterHelper` in the store), so Growth, which reads the newest
+answers, doesn't keep Codex off after the helper is saved from the Claude Code
+card. Calls made while such a look runs share it.
+
+Measured on macOS 26.6 with a sandboxed test app (2026-11-24): the script runs
+unsandboxed with the real HOME and TMPDIR, the app's PATH and none of the app's
+other variables; the pipes work both ways at once; it reads and writes the app's
+container with no macOS question; the completion handler says "exited with
+status N" or carries the signal as its POSIX code. `helper.sh` names its version
+on its second line, and a build that needs a newer one bumps `HELPER_VERSION`, so
+the card asks to update it. zsh reads a script as it runs it, so the file is
+never rewritten while the tests run it (each test run writes its own copy).
+
 ## Codex agent (desktop only)
 
 The agent screen's second tab, **Codex**, and any Agent tab chat switched to
@@ -1055,7 +1214,10 @@ login (below), and then a short `codex app-server` probe that answers
 then is killed. The probe starts no conversation and uses no plan usage. It
 reports the plan ("Uses your ChatGPT Plus plan"), whether it is an API key
 instead, and the models the login has; the e-mail address stays in Rust. The
-Mac App Store build reports it unavailable, as for Claude Code.
+Mac App Store build starts it through the helper, as for Claude Code. There
+the sandbox may look at a file outside the container but not list a folder, so
+the search of the editors' extension folders lists them with `/bin/ls` through
+the helper (`outside::folder_names`).
 
 **The Codex home.** Codex reads its settings, skills, plugins, MCP servers,
 hooks, AGENTS.md and memories from its home folder, `~/.codex`. None of the
@@ -1080,8 +1242,8 @@ permission, environment, apps and collaboration instructions left out, the
 skill list left out and Codex's bundled skills not installed, the user-input
 tool off, and the features for the shell, unified exec, shell snapshots, apps,
 plugins, hooks, memories, image generation, image viewing, the browser,
-computer use, multi-agent, goals, the sleep tool, tool suggestions, skill
-search, realtime, worktrees and the guardian off. A feature this Codex does not
+computer use, goals, the sleep tool, tool suggestions, skill search,
+realtime, worktrees and the guardian off. A feature this Codex does not
 know is ignored, so one file serves old and new versions. `code_mode_host`
 stays on: the current models reach every tool, the design tools too, by writing
 JavaScript for `exec`, which runs in a V8 isolate with no file system, no
@@ -1089,9 +1251,58 @@ network and no Node (checked: `require`, `fetch`, `process` and `import('fs')`
 all fail). What `exec` can call is the design tools, three MCP resource tools
 for the design server, a clock, and `apply_patch`, which the read-only sandbox
 refuses ("writing is blocked by read-only sandbox; rejected by user approval
-settings"). The sub-agent tools come with the model and cannot be switched off;
-a sub-agent would have the same tools, and the brief tells the model not to use
-them.
+settings"). Sub-agents are off as well, in the form the installed Codex reads
+(`config_toml`, picked by the version `--version` prints): `[agents] enabled =
+false` from 0.145.0-alpha.17, the first build with that key, and `[features]
+multi_agent = false` before it, since older Codex, the earlier 0.145.0 alphas
+too, reads an unknown `[agents]` key as an agent role and the config would not
+load. Versions compare in semver's order (alpha.9 before alpha.17, a
+prerelease before its release). The version is only a first guess (none at all
+for an unreadable one, or 0.0.0, which a build from any of Codex's development
+revisions prints, while a build from a release tag prints that release).
+Detection asks Codex itself: after `initialize` the probe sends `config/read`,
+which reads the config again and refuses with the reason when it can't. That
+matters because an app-server that can't read its config starts on its
+defaults with only a `configWarning` ("Invalid configuration; using
+defaults."), answers the login check, and fails when a chat starts. When Codex
+refuses the `[agents]` table, `detect_in` writes the other key and probes once
+more; the form Codex read is kept for that file until it changes, and comes
+before the version's guess. The answer is read by its JSON-RPC code and the
+field Codex names, never by searching the text. config/read's validation step
+refuses with -32603 "invalid configuration: <error>\nin `<field>`" in both
+0.145.0-alpha.16 (its source) and 0.171 (measured); `refuses_agents_key` switches
+only for a type error at `agents.enabled`, or the older build's exact
+"invalid type: boolean `false`, expected struct AgentRoleToml" at `agents`
+(measured with a copy of that build's table and its toml 0.9.11 and serde
+1.0.228). Any other refusal is shown as Codex put it and switches nothing: an
+unreadable file answers -32603 "failed to read configuration layers: ...
+Permission denied" (a folder named `[agents]` in its path included), and moving
+a modern Codex to the older key would leave its sub-agents on. A Codex with no
+`config/read` answers -32600 "Invalid request: unknown variant `config/read`,
+..." (0.62.0's source; 0.171 answers any unknown method that way, measured), so
+`unknown_config_read` takes that code with that start, or -32601, and the probe
+goes on to the account with the version's guess unconfirmed; a setting whose
+value reads config/read (`approval_policy = "config/read"` gives -32603 at
+`approval_policy`) is a refusal, so the app doesn't say Ready for a Codex whose
+chats can't start. A Codex that stopped or hung is reported as it is. Checked
+through `detect_in` with the installed 0.171.0-alpha.13.2 behind small wrapper
+scripts, offline (an API-key login, OpenAI's address on a closed local port),
+2026-11-25: as installed it read the current key and kept it; made to refuse
+the `[agents]` value it switched to the older key, kept it, and the next look
+started it once; with its config unreadable on the first start (also inside a
+folder named `[agents]`) it showed the error and switched nothing, and the next
+look read and kept the current key; with `approval_policy = "config/read"` it
+was not Ready and showed Codex's reason.
+Measured on 0.171.0-alpha.13.2 (2026-11-25), through the app's own probe: both
+forms read (the older one with a deprecation `configWarning`), and
+`enabled = "nope"` was refused with -32603 "invalid configuration: invalid
+type: string "nope", expected a boolean / in `agents.enabled`", shown on one
+line. The 0.145.0-alpha.16 source reloads the config for `config/read` the same
+way. `multi_agent = false` alone no longer does it: measured on 0.171.0-alpha
+against a stand-in Responses API (2026-11-25), the model's request then carried
+`spawn_agent`, `wait_agent`, `list_agents` and the `collaboration` namespace, and
+Codex printed a deprecation warning that reached every chat; with `[agents]
+enabled = false` none of them, no warning, and a request a fifth smaller.
 
 **Launching it.** The page supplies only the model, the conversation to resume
 and its page count, all validated:

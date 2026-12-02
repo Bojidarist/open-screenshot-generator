@@ -2,18 +2,38 @@
 
 [![License: MIT](https://img.shields.io/github/license/dotnetdreamer/open-screenshot-generator)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/dotnetdreamer/open-screenshot-generator)](https://github.com/dotnetdreamer/open-screenshot-generator/releases/latest)
+[![Join r/openscrgen on Reddit](https://img.shields.io/badge/Reddit-Join%20r%2Fopenscrgen-FF4500?logo=reddit&logoColor=white)](https://www.reddit.com/r/openscrgen)
 
 Make screenshots and preview videos for the App Store and Google Play. Start with a template, add screenshots of your app, change the text and colors, then export the finished files at store sizes.
 
-Open the [web editor](https://editor.openscrgen.app), download the [desktop app](https://github.com/dotnetdreamer/open-screenshot-generator/releases/latest), or [watch the walkthrough](https://youtu.be/gfABjk1Q_Z0?si=uWIIoq1cgQIQSgud).
+Get the free desktop app for Mac, Windows and Linux, or edit right away in the [web editor](https://editor.openscrgen.app). You can also [watch the walkthrough](https://youtu.be/gfABjk1Q_Z0?si=uWIIoq1cgQIQSgud).
+
+<p align="center">
+  <a href="https://apps.apple.com/app/id6822657542"><img src="docs/badges/mac-app-store.svg" alt="Download on the Mac App Store" height="48"></a>
+  &nbsp;&nbsp;
+  <a href="https://apps.microsoft.com/detail/9nt28z42qkcd"><img src="docs/badges/microsoft-store.svg" alt="Download from the Microsoft Store" height="50"></a>
+  &nbsp;&nbsp;
+  <a href="https://github.com/dotnetdreamer/open-screenshot-generator/releases/latest"><img src="docs/badges/github.svg" alt="Download from GitHub" height="48"></a>
+  &nbsp;&nbsp;
+  <a href="https://editor.openscrgen.app"><img src="docs/badges/web-editor.svg" alt="Edit now in your web browser" height="48"></a>
+</p>
+
+<p align="center"><sub>The web editor needs no install and no account. The desktop app adds Capture, store uploads and more: <a href="#feature-checklist-web-vs-desktop">see the checklist</a>.<br>To use Claude Code or Codex, the Mac App Store version asks you once to save a small helper file.</sub></p>
 
 <div align="center">
 
-https://github.com/user-attachments/assets/92348435-668f-4a58-b0be-0b939841150d
+https://github.com/user-attachments/assets/1b1d7ff4-5f89-4fc5-8e48-efbe89782562
 
 </div>
 
 ## What's new
+
+### November 2026
+
+- Make your [app's icon](docs/APP-ICON.md) for every app store, and [remove the background](docs/REMOVE-BACKGROUND.md) from any photo.
+- Design your screenshots once and get them [for iPad, Android and Mac](docs/DEVICES.md) too, and [grab your app's screens](docs/CAPTURE.md) in every language.
+- See your [downloads and reviews](docs/GROWTH.md) in one place, and get a [free website](docs/WEBSITE.md) for your app, with [tips to show up on Google](docs/SEO.md).
+- Quick start [matches designs to your kind of app](docs/TEMPLATE-MATCHING.md): the designs made for apps like yours come first, from your screenshots and words in any language. The model runs on your computer.
 
 ### 14 October 2026: Codex joins Claude Code in the desktop app
 
@@ -34,12 +54,17 @@ Recent additions also include a second window for the right panel, project versi
 
 You can also:
 
-- Choose from 101 templates for app screenshots, Apple Watch, Mac, preview videos, and Google Play feature graphics.
+- Choose from 103 templates for app screenshots, Apple Watch, Mac, preview videos, and Google Play feature graphics.
 - Make one layout for several languages and edit each language's text and screenshots.
+- See your design laid out again for the iPad, Android tablets and the Mac, and export every set at once.
 - Make preview videos from a screen recording.
+- Take screenshots of your app straight from the iPhone Simulator or an Android emulator, in every language, in the desktop app.
 - Ask the AI agent to pick a template, place screenshots, and draft text.
 - Save versions of your project, share a copy, or invite others to edit with you.
 - Upload finished screenshots to App Store Connect or Google Play from the desktop app.
+- See your app's App Store downloads, conversion, reviews and listing problems, and whether your new screenshots sold better, in the desktop app.
+- See where your app ranks in App Store search for the words you pick, every day, and add missing words to your store page.
+- Make a website for your app, with a support page and a privacy policy in every language, and put it online on your own GitHub account.
 
 ## A closer look
 
@@ -55,7 +80,7 @@ The canvas holds all your designs together. Choose an item to change it in the r
 
 ## How it compares
 
-Open Screenshot Generator is free and open source, with no watermark or export cap. You can use it without an account and save projects locally. The site has longer comparisons with [AppScreens](https://openscrgen.app/appscreens-alternative), [Previewed](https://openscrgen.app/previewed-alternative), [AppMockUp](https://openscrgen.app/appmockup-alternative), and [Smartmockups](https://openscrgen.app/smartmockups-alternative).
+Open Screenshot Generator is free and open source, with no watermark or export cap. You can use it without an account and save projects locally. [Compare it with other screenshot tools](https://openscrgen.app/compare) on one page, with their prices and what each one does best. The site also has longer comparisons with [AppScreens](https://openscrgen.app/appscreens-alternative), [Previewed](https://openscrgen.app/previewed-alternative), [AppMockUp](https://openscrgen.app/appmockup-alternative), and [Smartmockups](https://openscrgen.app/smartmockups-alternative).
 
 ## Feature checklist: web vs desktop
 
@@ -64,14 +89,24 @@ Both versions use the same editor. The desktop app adds features that need acces
 | Feature | Web editor | Desktop app |
 | --- | --- | --- |
 | Templates, design tools, languages, store size PNG export | Yes | Yes |
+| Every device: your design laid out for iPad, Android and Mac sizes | Yes | Yes |
+| Quick start's matching to your kind of app, with a model on your computer (a 301 MB download in the background once the app opens; Settings turns it off) | In Chrome or Edge | On Windows |
+| App icon: one design, every size for iPhone, Android, Mac and the stores | Yes, as a zip | Yes, as a zip, a folder or straight into your app's folder |
 | Preview video export | In Chrome or Edge | Yes |
 | AI agent with your own API key | Yes | Yes |
 | AI agent with an existing assistant account | Copy and paste, or use the [companion extension](extension/README.md) | Built in assistant window |
 | Built in or local AI providers | No | Yes |
-| AI agent in Claude Code or Codex, on your Claude or ChatGPT plan | No | Yes |
+| AI agent in Claude Code or Codex, on your Claude or ChatGPT plan | No | Yes (the Mac App Store version asks you once to save a small helper file) |
 | Coding agent design tools | With the [web relay](infra/vps/mcp-relay/README.md) or CLI | Built in MCP server |
 | Save to your own Google Drive or GitHub account | Yes | Yes |
 | Upload screenshots directly to App Store Connect or Google Play | No | Yes |
+| Capture: screenshots and recordings from the iPhone Simulator, Android emulators and phones | No | Yes |
+| Remove background: people and products cut out of photos on your computer, a Custom tab of your own pictures, backed up to Google Drive or GitHub | Yes | Yes, plus your Mac's own cut-out on macOS 14 and later |
+| Growth: App Store and Google Play numbers, reviews, store page checks, results of new screenshots | Empty screens only | Yes |
+| Growth: competitors' screenshots, ratings, versions and prices in each country, with alerts for new screenshots | App Store apps | App Store and Google Play apps |
+| Growth: your rank in App Store search for each keyword, every day, with ideas for more keywords | Yes | Yes |
+| Website: home, support and privacy pages, put online with your GitHub account | Yes, with a GitHub token until the sign-in service asks for public repositories | Yes |
+| Store compliance: why the stores turn apps down and how to fix it, explained in plain words, plus a checklist before review, the dates new laws and store rules start, and an AI check of your screenshots' words | Yes (the AI check needs an AI set up in the AI panel) | Yes |
 
 ## Command line and coding agents
 
@@ -134,6 +169,10 @@ Templates are JSON files in [public/data/projects/](public/data/projects/). To a
 - The web editor needs Chrome or Edge for MP4 export. PNG export works in other browsers.
 - `npm start` starts the development server. Use `npm run build` to make a production build.
 - Contributors should run `npm run typecheck` and the [end to end tests](tests/e2e/README.md). The build does not check types, and the lint script currently opens a setup prompt.
+
+## Community
+
+Join [r/openscrgen](https://www.reddit.com/r/openscrgen) on Reddit to ask questions, show the screenshots you made, and suggest what we should build next.
 
 ## Contributing
 

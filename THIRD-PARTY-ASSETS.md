@@ -148,7 +148,52 @@ Practically:
 - **Keep the record.** If you add assets, add rows. A fork with no provenance
   record is a fork that cannot answer a takedown.
 
-## 5. Scope and disclaimer
+## 5. The background remover's model and runtime
+
+Remove background ([docs/REMOVE-BACKGROUND.md](https://github.com/dotnetdreamer/open-screenshot-generator/blob/main/docs/REMOVE-BACKGROUND.md))
+runs a machine learning model on the user's computer. Nothing of it is in this
+repository or in the npm package; the app downloads it the first time it is
+needed, from the addresses in
+[src/lib/cutout/models.ts](https://github.com/dotnetdreamer/open-screenshot-generator/blob/main/src/lib/cutout/models.ts),
+and checks each file against its SHA-256 before keeping it.
+
+| What | Licence | Where it comes from |
+| --- | --- | --- |
+| BiRefNet lite weights (Zheng Peng and others, "Bilateral Reference for High-Resolution Dichotomous Image Segmentation", CAAI AIR 2024) | MIT, copyright 2024 ZhengPeng | [ZhengPeng7/BiRefNet_lite](https://huggingface.co/ZhengPeng7/BiRefNet_lite) |
+| Its 1024 pixel fp16 ONNX export, rewritten for WebGPU | MIT | [runes/birefnet-lite-webgpu](https://huggingface.co/runes/birefnet-lite-webgpu), commit d553b221 |
+| Its 512 pixel fp16 ONNX export | MIT, copyright 2024 ZhengPeng and 2026 Studio Ludens V.O.F. | [studioludens/birefnet-lite-512](https://huggingface.co/studioludens/birefnet-lite-512), commit 962e6796 |
+| onnxruntime-web 1.31.1, whose WebAssembly file the build copies into `public/cutout/ort/` | MIT, copyright Microsoft Corporation | the `onnxruntime-web` npm package |
+
+The BiRefNet authors note that the weights were trained on datasets with
+licences of their own (DIS5K among them); see their model card. Models with a
+non-commercial licence (BRIA's RMBG 1.4, 2.0 and 3.0) were looked at and not
+used for that reason. On a Mac with macOS 14 or later the app also uses Apple's
+Vision framework, part of macOS, which ships nothing with the app.
+
+## 6. Quick start's matching model
+
+Quick start can rank designs with a model that runs on the user's computer
+([docs/TEMPLATE-MATCHING.md](https://github.com/dotnetdreamer/open-screenshot-generator/blob/main/docs/TEMPLATE-MATCHING.md)).
+It is on unless the user turns it off in Settings. Like the background
+remover's model, none of it is in this repository or in the npm package: the
+app downloads it in the background once the editor opens, from the addresses in
+[src/lib/intake/semanticModel.ts](https://github.com/dotnetdreamer/open-screenshot-generator/blob/main/src/lib/intake/semanticModel.ts),
+and checks each file against its SHA-256 before keeping it. Only the text and
+vision files are downloaded, never the audio encoder.
+
+| What | Licence | Where it comes from |
+| --- | --- | --- |
+| EmbeddingGemma 2 (Google DeepMind) | Apache 2.0 | [google/embeddinggemma-2](https://huggingface.co/google/embeddinggemma-2), commit f9972ac2 |
+| Its 4-bit ONNX export: tokenizer, text model and vision encoder | Apache 2.0 | [onnx-community/embeddinggemma-2-ONNX](https://huggingface.co/onnx-community/embeddinggemma-2-ONNX), commit daa72c51 |
+| One vector per template made with it, `public/data/ai/template-embeddings.json` | Made by this project from its own template descriptions (`npm run gen:template-embeddings`) | this repository |
+| @huggingface/tokenizers 0.2.0, bundled into `public/template-matching/template-matching-runtime.js` at build time | Apache 2.0, copyright Hugging Face | the `@huggingface/tokenizers` npm package |
+| onnxruntime-web 1.31.1, the background remover's copy in `public/cutout/ort/` | MIT, copyright Microsoft Corporation | the `onnxruntime-web` npm package |
+
+The model card links the Gemma Prohibited Use Policy, which applies to uses of
+the model. The export's own model card does not say which commit of the
+official checkpoint it was made from, so the two commits are recorded apart.
+
+## 7. Scope and disclaimer
 
 This file records what the project knows about the provenance of the files it
 ships and the rule the published package follows. It is written by the

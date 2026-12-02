@@ -61,6 +61,60 @@ body {
     --chart-3: 197 37% 24%;
     --chart-4: 43 74% 66%;
     --chart-5: 27 87% 67%;
+
+    /* Growth charts. The series blue and the highlight orange are slots 1 and
+       2 of the validated categorical palette (dataviz reference), stepped per
+       theme; good and bad are its success text and critical status. */
+    --growth-series: 213 68% 50%;
+    --growth-compare: 45 3% 52%;
+    --growth-highlight: 17 82% 56%;
+    --growth-good: 120 100% 19%;
+    --growth-bad: 0 61% 52%;
+    /* The Ask AI assistant: its avatar, its cards, and the ring it draws
+       around a control in the Growth browser (driver.ts uses the same violet). */
+    --growth-assistant: 252 100% 66%;
+    /* Stars, one to five: a diverging scale, red through a neutral grey to
+       blue, so the order reads in colour without leaning on red against
+       green. Checked with the dataviz validator against the card surface:
+       neighbours apart for protanopia and deuteranopia (worst 15.5) and for
+       full colour vision (worst 15.7). Three stars, the neutral middle, is
+       under 3:1 against the card, so every chart of stars has a legend and
+       its counts as text. */
+    --growth-star-1: 0 59% 45%;
+    --growth-star-2: 17 82% 56%;
+    --growth-star-3: 55 9% 74%;
+    --growth-star-4: 213 77% 56%;
+    --growth-star-5: 214 72% 34%;
+    /* Review tags: the eight slots of the validated categorical palette, in
+       its order, so tags taken in turn stay apart. Each tag also shows its name. */
+    --growth-tag-1: 213 68% 50%;
+    --growth-tag-2: 17 82% 56%;
+    --growth-tag-3: 159 73% 40%;
+    --growth-tag-4: 41 100% 46%;
+    --growth-tag-5: 337 70% 70%;
+    --growth-tag-6: 120 100% 26%;
+    --growth-tag-7: 248 62% 58%;
+    --growth-tag-8: 0 73% 59%;
+    /* Apps on Growth's Today screen take the tag slots above, in the account's
+       order. The map's five shades of downloads are one hue, palest for the
+       fewest: steps 150, 250, 400, 550 and 700 of the dataviz reference's
+       sequential blue. */
+    --growth-map-1: 212 83% 84%;
+    --growth-map-2: 211 82% 74%;
+    --growth-map-3: 211 84% 56%;
+    --growth-map-4: 213 75% 43%;
+    --growth-map-5: 215 80% 27%;
+    /* Store compliance: the shield's green, and the four levels of a rule or a
+       deadline. Each is a text colour, drawn on its own 12% tint, and reads at
+       4.5:1 or more on the card, the tint, the grey ground and a muted row. */
+    --rules-accent: 160 72% 25%;
+    --rules-critical: 0 72% 40%;
+    --rules-high: 21 90% 34%;
+    --rules-medium: 36 92% 28%;
+    --rules-low: 215 16% 38%;
+    /* SEO: the view's indigo, a text colour on its own 12% tint (6.6:1 there,
+       8.1:1 on the card). Severity badges reuse the --rules-* levels above. */
+    --seo-accent: 248 62% 50%;
   }
 
   /* Dark editor chrome. Same roles as the light palette above, same slate blue
@@ -118,6 +172,44 @@ body {
     --chart-3: 30 80% 55%;
     --chart-4: 280 65% 60%;
     --chart-5: 340 75% 55%;
+
+    --growth-series: 213 77% 56%;
+    --growth-compare: 45 3% 52%;
+    --growth-highlight: 17 70% 50%;
+    --growth-good: 120 86% 34%;
+    --growth-bad: 0 61% 52%;
+    --growth-assistant: 252 100% 74%;
+    /* The same scale stepped for the dark card: the ends bright, the middle
+       steps dark (worst neighbours 14.3 for colour blindness, 16.5 for full
+       colour vision). */
+    --growth-star-1: 0 72% 65%;
+    --growth-star-2: 16 56% 31%;
+    --growth-star-3: 53 3% 45%;
+    --growth-star-4: 214 72% 34%;
+    --growth-star-5: 213 77% 68%;
+    --growth-tag-1: 213 77% 56%;
+    --growth-tag-2: 17 70% 50%;
+    --growth-tag-3: 159 73% 36%;
+    --growth-tag-4: 40 100% 39%;
+    --growth-tag-5: 338 61% 58%;
+    --growth-tag-6: 120 100% 26%;
+    --growth-tag-7: 247 69% 72%;
+    --growth-tag-8: 0 72% 65%;
+    /* On the dark card the most downloads is the brightest shade: steps 650,
+       550, 400, 300 and 150. */
+    --growth-map-1: 214 82% 32%;
+    --growth-map-2: 213 75% 43%;
+    --growth-map-3: 211 84% 56%;
+    --growth-map-4: 211 83% 68%;
+    --growth-map-5: 212 83% 84%;
+    /* The same, lighter for the dark card (4.8:1 or more on its tint). */
+    --rules-accent: 156 60% 55%;
+    --rules-critical: 0 85% 72%;
+    --rules-high: 24 92% 65%;
+    --rules-medium: 43 90% 60%;
+    --rules-low: 215 18% 68%;
+    /* The same, lighter for the dark card (6.4:1 there). */
+    --seo-accent: 248 90% 76%;
   }
 
   /* The tokens alone are not enough: an artboard also has to opt out of the
@@ -311,6 +403,14 @@ pre {
 /* Smooth scrolling behavior for the entire page */
 html {
   scroll-behavior: smooth;
+}
+
+/* The page itself never bounces past its edges. In the desktop app's web view
+   a trackpad flick otherwise pulls the whole window's content away and shows
+   the empty view behind it. Panels that scroll keep scrolling. */
+html,
+body {
+  overscroll-behavior: none;
 }
 
 /* Styles for scaled artboards */
@@ -513,4 +613,78 @@ html.palette-dragging [data-sidebar="sidebar"][data-mobile="true"] {
    screen there. */
 html[data-osg-panel] [data-editor-chrome-skeleton] {
   display: none;
+}
+
+/* While the Growth browser shows beside the Ask AI chat, a native view covers
+   the right of the window and anything drawn there would sit under it. The
+   toasts move to the top left, over Growth's header, where they cover none of
+   the chat's buttons (GrowthBrowserPane.tsx sets the attribute). */
+html[data-growth-browser] [data-toast-viewport] {
+  top: 0;
+  bottom: auto;
+  left: 3rem;
+  right: auto;
+}
+
+/* The Growth browser's status line while the Ask AI assistant works. */
+.growth-shimmer {
+  background: linear-gradient(90deg, transparent 0%, hsl(var(--growth-assistant) / 0.1) 50%, transparent 100%);
+  background-size: 200% 100%;
+  animation: growth-shimmer 1.8s linear infinite;
+}
+
+@keyframes growth-shimmer {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .growth-shimmer {
+    animation: none;
+  }
+}
+
+/* The Every device view (devices/EveryDeviceDialog.tsx): when the device
+   changes, an artboard's preview stays mounted, so its size and every layer's
+   box glide to the new layout instead of jumping. Text size glides with them. */
+.osg-morph,
+.osg-morph > div,
+.osg-morph [data-artboard-surface],
+.osg-morph [data-artboard-surface] > * {
+  transition-property: width, height, left, top, transform;
+  transition-duration: 520ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+.osg-morph [data-artboard-surface] > * * {
+  transition-property: font-size;
+  transition-duration: 520ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .osg-morph,
+  .osg-morph * {
+    transition: none !important;
+  }
+}
+
+/* The app icon window's Android preview: the front layer drifts over the back,
+   the way a launcher nudges an adaptive icon. Still for anyone who asked the
+   system for less motion. */
+@keyframes osg-icon-drift {
+  0%, 100% { transform: translate(0, 0); }
+  25% { transform: translate(3%, -2%); }
+  50% { transform: translate(-2%, 3%); }
+  75% { transform: translate(-3%, -1.5%); }
+}
+.osg-icon-drift {
+  animation: osg-icon-drift 7s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .osg-icon-drift {
+    animation: none;
+  }
 }

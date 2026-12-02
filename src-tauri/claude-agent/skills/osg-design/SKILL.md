@@ -32,8 +32,6 @@ One design tool call at a time, always: each call reads the canvas the previous 
 
 ## Rules that otherwise fail silently
 
-- Pairs. Pass x with y, and width with height. An x alone also moves the element to y 0, and a
-  width alone is dropped without an error.
 - null clears. An explicit null removes a property (shadow, fillGradient, an animation's enter
   or exit). Leaving a key out leaves it as it is.
 - Fonts. fontFamily must be a family list_fonts returns, or the call is rejected with the nearest
@@ -256,6 +254,14 @@ on a proof board.
   an image from an http(s) link the user gives you and returns its ref. When the user's app
   folder is attached, import_project_image does the same for a picture in it, by its absolute
   path, and web links are refused.
+- The user's own pictures: list_my_images lists what they cut out or kept (people, products,
+  logos), with a ref for imageSrc and the size; look there before asking for a picture.
+  remove_background cuts the subject out of a picture (source, an asset ref or a link) and
+  returns a transparent PNG ref to place with add_element, or, given the elementId of an image
+  element, swaps its picture for the cut-out in place. It takes seconds a picture; when it says
+  the model is downloading, wait a minute and call it again. save_to_my_images keeps a picture
+  as it is for later. Cut out a person or a product when it should stand on the artboard's own
+  background, not a photo's.
 - Arrangements: group_elements tags layers as one group. transform_elements moves (dx and dy, or
   x and y for the top left corner) or scales (about the centre) a group or a list of elementIds.
   align_elements lines two or more up on one edge (left, center-h, right, top, middle-v, bottom).
@@ -280,7 +286,7 @@ Change what the user asked about and keep the rest of the set consistent with it
   artboardId when you know it.
 - Bigger or smaller: transform_elements with elementIds and scale (about 1.15 or 0.87) resizes
   around the centre, and for text it scales fontSize and the box together. Measure and look.
-- Move: update_element with x and y together, or transform_elements with dx and dy.
+- Move: update_element with x, y or both, or transform_elements with dx and dy.
 - Darker, lighter, another colour: set_background on every board of the set unless one was named,
   then check the text contrast.
 - Another font: list_fonts, then update_element fontFamily on every headline and subline of the

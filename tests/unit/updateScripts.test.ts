@@ -4,6 +4,8 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   belongsToVersion,
   buildManifest,
@@ -12,7 +14,9 @@ import {
   compareVersions,
   decodeMinisign,
   describeBundle,
+  describeReleaseAsset,
   endpointTemplate,
+  fragmentName,
   parseArgs,
   platformKeys,
   publishedName,
@@ -166,4 +170,153 @@ test('arguments read as flags with values, bare flags, and words', () => {
     positional: ['publish'],
     flags: { dir: 'out', 'dry-run': true, rollout: '25' },
   });
+});
+
+test('the two Mac builds, made on the same kind of runner, keep their own update files and fragments', () => {
+  // Both Mac legs run on an Apple chip runner; the Intel one cross-builds.
+  const arm = describeBundle('aarch64-apple-darwin/release/bundle/macos/Open Screenshot Generator.app.tar.gz', 'arm64');
+  const intel = describeBundle('x86_64-apple-darwin/release/bundle/macos/Open Screenshot Generator.app.tar.gz', 'arm64');
+  assert.ok(arm && intel);
+  assert.deepEqual(arm.arches, ['aarch64']);
+  assert.deepEqual(intel.arches, ['x86_64']);
+
+  const leg = (kind: { os: string; bundle: string; arches: string[] }, file: string, sha256: string) => ({
+    version: '1.0.12',
+    entries: [{ file, keys: platformKeys(kind), size: 1, sha256, signature: SIGNATURE }],
+  });
+  const armFile = publishedName('Open Screenshot Generator.app.tar.gz', { version: '1.0.12', ...arm });
+  const intelFile = publishedName('Open Screenshot Generator.app.tar.gz', { version: '1.0.12', ...intel });
+  assert.equal(armFile, 'Open.Screenshot.Generator_1.0.12_aarch64.app.tar.gz');
+  assert.equal(intelFile, 'Open.Screenshot.Generator_1.0.12_x86_64.app.tar.gz');
+
+  const legs = [
+    leg(arm, armFile, 'a'.repeat(64)),
+    leg(intel, intelFile, 'b'.repeat(64)),
+    {
+      version: '1.0.12',
+      entries: [
+        { file: 'Open.Screenshot.Generator_1.0.12_x64-setup.exe', keys: ['windows-x86_64-nsis'], size: 1, sha256: 'c'.repeat(64), signature: SIGNATURE },
+        { file: 'Open.Screenshot.Generator_1.0.12_x64_en-US.msi', keys: ['windows-x86_64-msi'], size: 1, sha256: 'd'.repeat(64), signature: SIGNATURE },
+      ],
+    },
+    {
+      version: '1.0.12',
+      entries: [
+        { file: 'Open.Screenshot.Generator_1.0.12_amd64.AppImage', keys: ['linux-x86_64-appimage'], size: 1, sha256: 'e'.repeat(64), signature: SIGNATURE },
+        { file: 'Open.Screenshot.Generator_1.0.12_amd64.deb', keys: ['linux-x86_64-deb'], size: 1, sha256: 'f'.repeat(64), signature: SIGNATURE },
+      ],
+    },
+  ];
+
+  // Fragments collected from several builds can share one folder, so a shared
+  // name would leave one of them behind.
+  const names = legs.map((fragment) => fragmentName(fragment.entries));
+  assert.deepEqual(names, [
+    'fragment-darwin-aarch64.json',
+    'fragment-darwin-x86_64.json',
+    'fragment-windows-x86_64.json',
+    'fragment-linux-x86_64.json',
+  ]);
+  assert.equal(new Set(names).size, legs.length);
+
+  const manifest = buildManifest({ version: '1.0.12', pubDate: 0, fragments: legs });
+  assert.equal(manifest.artifacts['darwin-aarch64-app'].file, armFile);
+  assert.equal(manifest.artifacts['darwin-x86_64-app'].file, intelFile);
+  assert.equal(Object.keys(manifest.artifacts).length, 6);
+
+  // A universal build still serves both Macs from one leg.
+  assert.equal(
+    fragmentName([{ keys: ['darwin-aarch64-app', 'darwin-x86_64-app'] }]),
+    'fragment-darwin-aarch64_darwin-x86_64.json'
+  );
+});
+
+test('the release notes link to the Mac downloads under the names the release workflow gives them', () => {
+  const workflow = fs.readFileSync(path.join(process.cwd(), '.github', 'workflows', 'desktop.yml'), 'utf8');
+  const notes = fs.readFileSync(path.join(process.cwd(), '.github', 'release-notes.md'), 'utf8');
+  const pattern = workflow.match(/assetNamePattern: \$\{\{ matrix\.label && format\('([^']+)'/)?.[1];
+  assert.equal(pattern, 'Open.Screenshot.Generator_{0}_macos_{1}[ext]');
+  const labels = [...workflow.matchAll(/^\s+label: (\S+)$/gm)].map((match) => match[1]);
+  assert.deepEqual(labels, ['apple-silicon', 'intel']);
+  for (const label of labels) {
+    const dmg = pattern.replace('{0}', '<version>').replace('{1}', label).replace('[ext]', '.dmg');
+    assert.ok(notes.includes(`[\`${dmg}\`]`), `the notes show ${dmg}`);
+    assert.ok(notes.includes(`/releases/download/v<version>/${dmg}`), `the notes link to ${dmg}`);
+  }
+  assert.ok(!notes.includes('_universal.dmg'), 'no link to a universal download the release no longer has');
+});
+
+test('a downloaded Mac app is signed ad hoc, so macOS does not call it damaged', () => {
+  // An arm64 app with only the linker's signature seals no resources, and
+  // Gatekeeper calls a downloaded copy damaged. "-" has the bundler sign the
+  // whole app ad hoc; hardened runtime stays off so it runs as before.
+  const read = (file: string) => JSON.parse(fs.readFileSync(path.join(process.cwd(), 'src-tauri', file), 'utf8'));
+  const mac = read('tauri.conf.json').bundle.macOS;
+  assert.equal(mac.signingIdentity, '-');
+  assert.equal(mac.hardenedRuntime, false);
+  // The App Store build overrides the identity from APPLE_SIGNING_IDENTITY and
+  // keeps the hardened runtime it was approved with.
+  assert.equal(read('tauri.appstore.conf.json').bundle.macOS.hardenedRuntime, true);
+});
+
+// The files of two real releases, as GitHub lists them.
+const RELEASE_1_0_13 = [
+  'Open.Screenshot.Generator_1.0.13_amd64.AppImage',
+  'Open.Screenshot.Generator_1.0.13_amd64.AppImage.sig',
+  'Open.Screenshot.Generator_1.0.13_amd64.deb',
+  'Open.Screenshot.Generator_1.0.13_amd64.deb.sig',
+  'Open.Screenshot.Generator_1.0.13_macos_apple-silicon.app.tar.gz',
+  'Open.Screenshot.Generator_1.0.13_macos_apple-silicon.app.tar.gz.sig',
+  'Open.Screenshot.Generator_1.0.13_macos_apple-silicon.dmg',
+  'Open.Screenshot.Generator_1.0.13_macos_intel.app.tar.gz',
+  'Open.Screenshot.Generator_1.0.13_macos_intel.app.tar.gz.sig',
+  'Open.Screenshot.Generator_1.0.13_macos_intel.dmg',
+  'Open.Screenshot.Generator_1.0.13_x64-setup.exe',
+  'Open.Screenshot.Generator_1.0.13_x64-setup.exe.sig',
+  'Open.Screenshot.Generator_1.0.13_x64_en-US.msi',
+  'Open.Screenshot.Generator_1.0.13_x64_en-US.msi.sig',
+  'Open.Screenshot.Generator_1.0.13_x64_portable.zip',
+];
+const RELEASE_1_0_11_MAC = ['Open.Screenshot.Generator_1.0.11_universal.dmg', 'Open.Screenshot.Generator_universal.app.tar.gz'];
+
+test('every update payload on a release serves the systems it was built for, and nothing else counts', () => {
+  const served: Record<string, string[]> = {};
+  for (const name of RELEASE_1_0_13) {
+    const kind = describeReleaseAsset(name);
+    if (kind) served[name] = platformKeys(kind);
+  }
+  assert.deepEqual(served, {
+    'Open.Screenshot.Generator_1.0.13_amd64.AppImage': ['linux-x86_64-appimage'],
+    'Open.Screenshot.Generator_1.0.13_amd64.deb': ['linux-x86_64-deb'],
+    'Open.Screenshot.Generator_1.0.13_macos_apple-silicon.app.tar.gz': ['darwin-aarch64-app'],
+    'Open.Screenshot.Generator_1.0.13_macos_intel.app.tar.gz': ['darwin-x86_64-app'],
+    'Open.Screenshot.Generator_1.0.13_x64-setup.exe': ['windows-x86_64-nsis'],
+    'Open.Screenshot.Generator_1.0.13_x64_en-US.msi': ['windows-x86_64-msi'],
+  });
+  // A release from before the split serves both Macs from one tarball.
+  assert.equal(describeReleaseAsset(RELEASE_1_0_11_MAC[0]), null);
+  assert.deepEqual(describeReleaseAsset(RELEASE_1_0_11_MAC[1])?.arches, ['aarch64', 'x86_64']);
+});
+
+test('Desktop updates downloads every update payload of a release and its signature, and leaves the installers', () => {
+  const workflow = fs.readFileSync(path.join(process.cwd(), '.github', 'workflows', 'desktop-updates.yml'), 'utf8');
+  const patterns = [...workflow.matchAll(/--pattern '([^']+)'/g)].map((match) => match[1]);
+  assert.ok(patterns.length > 0, 'the workflow names what it downloads');
+  const glob = (pattern: string) => new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`);
+  const downloaded = (name: string) => patterns.some((pattern) => glob(pattern).test(name));
+  for (const name of [...RELEASE_1_0_13, ...RELEASE_1_0_11_MAC]) {
+    const payload = describeReleaseAsset(name) !== null;
+    const signature = name.endsWith('.sig') && describeReleaseAsset(name.slice(0, -'.sig'.length)) !== null;
+    assert.equal(downloaded(name), payload || signature, name);
+  }
+});
+
+test('the release workflow only releases; publishing to the update server is Desktop updates\' job', () => {
+  const release = fs.readFileSync(path.join(process.cwd(), '.github', 'workflows', 'desktop.yml'), 'utf8');
+  assert.ok(!/update_(channel|rollout|notes|critical)/.test(release), 'no update inputs on the release form');
+  assert.ok(!/environment: updates|UPDATES_ADMIN_TOKEN|release\.mjs publish/.test(release), 'no step that publishes to the update server');
+  // It still signs the update payloads, which publish needs from the release.
+  assert.ok(release.includes('--config src-tauri/tauri.updater.conf.json'));
+  const steer = fs.readFileSync(path.join(process.cwd(), '.github', 'workflows', 'desktop-updates.yml'), 'utf8');
+  assert.ok(steer.includes('from-release.mjs') && steer.includes('release.mjs publish'));
 });

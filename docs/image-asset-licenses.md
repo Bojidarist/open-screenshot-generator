@@ -36,6 +36,7 @@ ID (`<group>-as<ID>.png`) so every file traces to its Stock page at
 | touch-as623733433.png | 623733433 | POV of man hand touch gesture isolated on white background |
 | touch-as703311334.png | 703311334 | Woman hand touching virtual screen isolated on white background |
 | touch-as727752847.png | 727752847 | Hand touching or pointing on isolated background |
+| touch-as522881486.png | 522881486 | Black hand holding phone facing camera isolated on white background. (licensed 2026-11-25) |
 
 ### Girls
 
@@ -47,6 +48,7 @@ ID (`<group>-as<ID>.png`) so every file traces to its Stock page at
 | girls-as608612382.png | 608612382 | Young asian woman using smartphone, isolated white background |
 | girls-as616151886.png | 616151886 | Young woman on video call greeting with hand, isolated white |
 | girls-as622285813.png | 622285813 | Young woman in office shirt holding smartphone |
+| girls-as318620508.png | 318620508 | Young woman with afro hair texting on her smartphone on a city street (licensed 2026-11-25; mirrored left to right) |
 
 ### Guys
 
@@ -58,6 +60,26 @@ ID (`<group>-as<ID>.png`) so every file traces to its Stock page at
 | guys-as476183094.png | 476183094 | Young man on gray background looking at smartphone |
 | guys-as488088494.png | 488088494 | Indian Man Standing Using Phone Isolated |
 | guys-as625425247.png | 625425247 | Asian man showing mobile phone with thumbs up, yellow background |
+
+### Portraits
+
+Head and shoulders, all licensed 2026-11-25.
+
+| File | Stock ID | Title |
+| ---- | -------- | ----- |
+| portrait-as133944415.png | 133944415 | Young black woman with afro hairstyle smiling |
+| portrait-as163642346.png | 163642346 | Portrait of young emotional beautiful girl laughing with closed eyes over white background. |
+| portrait-as168466766.png | 168466766 | Headshot of cute redhead girl with hair bun wearing yellow cardigan looking at camera with shy charming smile and holding her neck, touched by nice compliment. |
+| portrait-as171305309.png | 171305309 | Portrait of an attractive smiling girl looking at camera |
+| portrait-as203786863.png | 203786863 | Beautiful young asian women smiling on white background |
+| portrait-as555020605.png | 555020605 | Smiling positive, attractive asian young woman wearing casual dress, cheerful portrait of beautiful brunette her with long hair, feeling happy looking at camera standing isolated on white background. |
+| portrait-as244803340.png | 244803340 | Close-up portrait of positive man in blue shirt, isolated on white background |
+| portrait-as303512281.png | 303512281 | young handsome bearded man in casual white sweater poses in studio on white background |
+| portrait-as342057151.png | 342057151 | Portrait of a young african man wearing hoodie |
+| portrait-as479584352.png | 479584352 | Close up smiling young black man by against background |
+| portrait-as488338515.png | 488338515 | Handsome young man in knitted sweater on white background |
+| portrait-as187373690.png | 187373690 | Studio shot of young man wearing blue turtleneck sweater against |
+| portrait-as572592392.png | 572592392 | Glad woman with curly hair, wears optical glasses, denim jacket, looks straightly at camera, isolated on grey background, enjoys lovely conversation, satisfied with finished work. |
 
 ### Couples
 
@@ -112,6 +134,56 @@ ID (`<group>-as<ID>.png`) so every file traces to its Stock page at
 | food-drink-as348511870.png | 348511870 | flying sandwich |
 | food-drink-as376289112.png | 376289112 | fresh tasty burger |
 | food-drink-as565185576.png | 565185576 | Chicken Burger with Lettuce |
+
+Added for the Repwell Fitness template, licensed on **2026-11-30** the same
+way. Backgrounds were removed with Adobe's "select subject" cutout and the
+soft edges cleaned of leftover white; the salad bowl is at most 1600 px, the
+chicken plate 900 px and the other pieces 720 px. The three tomato files are
+the separate pieces of one photo of falling tomatoes.
+
+| File | Stock ID | Title |
+| ---- | -------- | ----- |
+| food-drink-as208931948.png | 208931948 | Bowl of tasty salad with ripe avocado on white background |
+| food-drink-as834740214.png | 834740214 | Plate of healthy food chicken fillet, avocado and salad. |
+| food-drink-as564036246-whole.png | 564036246 | Whole and slice tomato falling in the air isolated on transparent background. |
+| food-drink-as564036246-wedge.png | 564036246 | Whole and slice tomato falling in the air isolated on transparent background. |
+| food-drink-as564036246-slice.png | 564036246 | Whole and slice tomato falling in the air isolated on transparent background. |
+| food-drink-as964112254.png | 964112254 | Mandarin, tangerine, orange slice isolated on transparent background |
+| food-drink-as375635271.png | 375635271 | shrimp isolated on a white background. |
+| food-drink-as522536425.png | 522536425 | Salad leaf. |
+| food-drink-as299431825.png | 299431825 | Spinach salad leaf isolated on white background. |
+| food-drink-as598694052.png | 598694052 | Halved hass avocado isolated on white |
+| food-drink-as377891922.png | 377891922 | Sliced cucumber isolated on a white background. |
+
+The palette's "Oatmeal with berries" tile (id food-drink-as180087870) shows
+the Calora template's existing file, `public/data/projects/calora-as180087870.png`
+(Stock 180087870, licensed 2026-07-20, see section 4), rather than a copy.
+
+### Fitness
+
+Licensed on **2026-11-30** for the Repwell Fitness template, processed like
+the food above, at most 900 px. The Kettlebell and Protein shaker tiles show
+the Calora template's existing files in `public/data/projects/` (licensed
+2026-07-20, see section 4), rather than copies.
+
+| File | Stock ID | Title |
+| ---- | -------- | ----- |
+| fitness-as540623979.png | 540623979 | dumbbells |
+| fitness-as617557791.png | 617557791 | Smart weight scale isolated on white background |
+| (tile fitness-as710579480) calora-as710579480.png | 710579480 | kettlebell gym equipment on white background |
+| (tile fitness-as177966215) calora-as177966215.png | 177966215 | Bottle with protein shake and powder on white background |
+
+### Sports
+
+Licensed on **2026-11-30** for the Propfern Player Props template. The
+background was removed with Adobe's "select subject" cutout, and the yellow
+kit was recoloured to mint and its blue trim and number to deep green,
+keeping the cloth's shading (the standard license allows modification). The
+kit and sneakers carry no logos. At most 2200 px.
+
+| File | Stock ID | Title |
+| ---- | -------- | ----- |
+| sports-as365116757.png | 365116757 | Young African-American basketball player on white background |
 
 ### Licensed, pending install (Adobe connector needs re-authentication)
 
@@ -172,6 +244,143 @@ in editable templates, not standalone downloads.
 | calora-as177966215.png | 177966215 | Bottle with protein shake and powder on white background (licensed 2026-07-20) | calora-macros.json |
 | amoura-dating-as321711560.png | 321711560 | Creative mock up image of woman hand holding craft paper coffee cup with copy space isolated on white background in minimalism style. (licensed 2026-08-16) | amoura-dating.json |
 | amoura-dating-as265366403.png | 265366403 | Two coffee cup overhead view flat lay (licensed 2026-08-16) | amoura-dating.json |
+| wishmint-avatars.png | 479330034, 298905292, 608612382 | Head crops of girls-as479330034, couples-as298905292 and girls-as608612382 (section 1) | wishmint-wishlist.json |
+| wishmint-avatar-beanie.png | 176708273 | Head crop of guys-as176708273.png (section 1) | wishmint-wishlist.json |
+| wishmint-avatar-curly.png | 298905292 | Head crop of couples-as298905292.png (section 1) | wishmint-wishlist.json |
+| wishmint-screen-profile.png | 299117684 | App screen with a head crop of guys-as299117684.png (section 1) | wishmint-wishlist.json |
+| wishmint-screen-birthday.png | 479330034, 568002174 | App screen with girls-as479330034 and a blurred girls-as568002174 (section 1) | wishmint-wishlist.json |
+| wishmint-screen-brands.png | 568605361, 608612382, 211660510 | App screen with girls-as568605361, girls-as608612382 and guys-as211660510 (section 1) | wishmint-wishlist.json |
+| wishmint-screen-friends.png | 616151886, 211660510, 568002174, 479330034 | App screen with head crops of those library photos (section 1) | wishmint-wishlist.json |
+| lavish-screen-profile.png | 436941892, 568605361 | App screen with education-as436941892 and girls-as568605361 (section 1) | lavish-creator-wishlist.json |
+| lavish-screen-inbox.png | 436941892 | App screen with a head crop of education-as436941892.png (section 1) | lavish-creator-wishlist.json |
+| lavish-screen-share.png, lavish-share-photo.png | 568002174 | girls-as568002174.png on a drawn sofa (section 1) | lavish-creator-wishlist.json |
+| lavish-room.png | 622285813 | girls-as622285813.png in a drawn room (section 1) | lavish-creator-wishlist.json |
+| lavish-screen-lookbook.png | 622285813, 268560315 | App screen with lavish-room.png and education-as268560315 (section 1) | lavish-creator-wishlist.json |
+| lavish-screen-lock.png | 398965262 | group-as398965262.png on a drawn beach (section 1) | lavish-creator-wishlist.json |
+| postie-park.png, postie-screen-photo.png | 262780760 | couples-as262780760.png in a drawn park (section 1) | postie-cards.json |
+| postie-screen-circle.png | 299117684, 488088494, 405130341, 298905292, 616151886, 268560315, 568002174 | App screen with head crops of those library photos (section 1) | postie-cards.json |
+| postie-artist-1.png to postie-artist-9.png | 476183094, 622285813, 722428418, 436829852, 616151886, 176708273, 298618010, 307920555, 479330034 | Head crops of those library photos, one per file in that order (section 1) | postie-cards.json |
+| hummi-bg-5.png | 483315298 | group-as483315298.png, blurred and darkened (section 1) | hummi-cash-gifts.json |
+| traceberry-screen-camera.png | 568605361 | girls-as568605361.png, painted at the top and a pencil sketch lower down (section 1) | traceberry-drawing.json |
+| traceberry-screen-upload.png | 479330034, 211660510, 299117684 | Painted head crops of those library photos, the same pictures as sketches/sketch-painted-1 to -3 (section 1) | traceberry-drawing.json |
+| traceberry-screen-share.png | 616151886, 176708273, 262780760, 622285813, 488088494 | Round head crops of those library photos as contact pictures (section 1) | traceberry-drawing.json |
+| paylark-screen-wellbeing.png | 616151886, 176708273, 622285813 | Those library photos on soft colour cards under "Need help?" (section 1) | paylark-benefits.json |
+| tenpost-screen-pick.png | 488088494 | App screen with guys-as488088494.png in a drawn elevator (section 1) | tenpost-ai-photos.json |
+| tenpost-screen-gallery.png | 568605361, 295798026, 405130341, 616151886, 298905292, 176708273 | App screen with those library photos as portraits on colour tiles (section 1) | tenpost-ai-photos.json |
+| tenpost-screen-compare.png | 479330034 | App screen with girls-as479330034.png in two drawn rooms, before and after (section 1) | tenpost-ai-photos.json |
+| tenpost-portrait-coral.png, -blue, -yellow, -purple, -green, -pink | 568605361, 295798026, 405130341, 616151886, 298905292, 176708273 | Those library photos, still cut out, framed for the six collage tiles, one per file in that order; each tile's colour is its own shape layer (section 1) | tenpost-ai-photos.json |
+| tenpost-person-park.png | 299117684 | guys-as299117684.png, still cut out, placed for the drawn park behind it (section 1) | tenpost-ai-photos.json |
+| askadeck-friends-pizza.png | 244073395 | group-as244073395.png, still cut out; the warm colour on it is the layer's own tint setting (section 1) | askadeck-questions.json |
+| askadeck-couple-sofa.png | 262780760 | couples-as262780760.png, still cut out; the warm colour on it is the layer's own tint setting (section 1) | askadeck-questions.json |
+| askadeck-couple-sea.png | 470959149 | couples-as470959149.png, still cut out (section 1) | askadeck-questions.json |
+| askadeck-pizza-table.png, askadeck-sofa-front.png | 244073395, 262780760 | The drawn table with the pizza and the drawn sofa seat that sit in front of those people; along the edges where the people meet them they keep a few pixels of those photos (section 1) | askadeck-questions.json |
+| askadeck-avatar.png | 622285813 | Head and shoulders of girls-as622285813.png, still cut out; the pink behind it is its own shape layer (section 1) | askadeck-questions.json |
+| lulu-wingwoman-face-1.png to lulu-wingwoman-face-5.png | 133944415, 303512281, 342057151, 488338515, 479584352 | Round head crops of those portrait cutouts, still cut out, one per file in that order; the colour under each face is its own shape layer (section 1) | lulu-wingwoman.json |
+| lulu-wingwoman-screen-profile.png | 342057151, 133944415 | App screen with portrait-as342057151 on a drawn sunset, and a round head crop of portrait-as133944415 (section 1) | lulu-wingwoman.json |
+| lulu-wingwoman-screen-chat.png, -foryou.png, -opener.png | 133944415, 303512281, 342057151, 488338515, 479584352, 187373690 | App screens with round head crops of those portraits; the for you screen also shows portrait-as133944415 in a card (section 1) | lulu-wingwoman.json |
+| plumfolio-invest-screen-quiz.png | 303512281, 168466766, 133944415, 244803340, 555020605, 342057151, 488338515 | App screen with small round head crops of those portraits beside the answers (section 1) | plumfolio-invest.json |
+| ringnote-calls-screen-call.png, echoline-recorder-screen-call.png | 244803340 | App screens with a round head crop of portrait-as244803340 as the caller (section 1) | ringnote-calls.json, echoline-recorder.json |
+| loopmate-gigs-expert.png | 572592392 | The same cutout as portraits/portrait-as572592392.png at a larger size, for the one artboard where it fills the width (section 1) | loopmate-gigs.json |
+| expertly-woman.png | 568605361 | Crop of the library photo girls-as568605361.png (section 1) | none now: kept for projects made with Expertly AI, a template since removed |
+| expertly-avatar-1.png | 622285813 | Head crop of girls-as622285813.png (section 1) | none now: kept for projects made with Expertly AI |
+| expertly-avatar-2.png | 488088494 | Head crop of guys-as488088494.png (section 1) | none now: kept for projects made with Expertly AI |
+| expertly-avatar-3.png | 176708273 | Head crop of guys-as176708273.png (section 1) | none now: kept for projects made with Expertly AI |
+| expertly-avatar-4.png | 299117684 | Head crop of guys-as299117684.png (section 1) | none now: kept for projects made with Expertly AI |
+| expertly-avatar-5.png | 405130341 | Head crop of education-as405130341.png (section 1) | none now: kept for projects made with Expertly AI |
+| expertly-avatar-6.png | 625425247 | Head crop of guys-as625425247.png (section 1) | none now: kept for projects made with Expertly AI |
+| loopmate-gigs-face-1.png to loopmate-gigs-face-5.png | 133944415, 244803340, 168466766, 342057151, 488338515 | Round head crops of those portrait cutouts, still cut out, one per file in that order; the colour under each face is its own shape layer (section 1) | loopmate-gigs.json |
+| loopmate-gigs-screen-online.png | 203786863 | App screen with a small round head crop of portrait-as203786863 as the profile picture (section 1) | loopmate-gigs.json |
+| peakready-training-screen-today.png | 303512281 | App screen with a small round head crop of portrait-as303512281 as the profile picture (section 1) | peakready-training.json |
+| repwell-fitness-screen-today.jpg | 180087870, 540623979, 617557791 | App screen with calora-as180087870, fitness-as540623979 and fitness-as617557791 as small task pictures (sections 1 and 4) | repwell-fitness.json |
+| repwell-fitness-screen-meals.jpg | 565185576, 180087870 | App screen with food-drink-as565185576 and calora-as180087870 as small meal pictures (sections 1 and 4) | repwell-fitness.json |
+| repwell-fitness-screen-macros.jpg | 565185576, 208931948, 180087870 | App screen with food-drink-as565185576, food-drink-as208931948 and calora-as180087870 as small meal pictures (sections 1 and 4) | repwell-fitness.json |
+| dingly-reminders-screen-family.png | 244803340, 488338515, 171305309, 303512281 | App screen with small round head crops of those portraits beside the shared list's people and tasks (section 1) | dingly-reminders.json |
 
 The `fg-screens/*.png` skeleton screens in that folder are original in-house
-artwork (generated placeholders), not licensed stock.
+artwork (generated placeholders), not licensed stock. So are parsnap-course.png,
+a drawn golf course, and the backdrops askadeck-backdrop-sea.png,
+askadeck-backdrop-sofa.png, askadeck-backdrop-pizza.png and
+tenpost-backdrop-park.png, drawn settings with no photo in them: where a person
+stood, the setting is filled in from its own colours either side.
+
+## 5. Original illustrations (`mascots/`, `objects/`, `stickers/`, `pixel/`, `products/`, `cards/`, `drawings/`, `sketches/`, `line-art/`, `emoji/`)
+
+The Mascots, 3D objects, Stickers, Products, Cards, Drawings and Line art
+groups are original artwork drawn for this project (SVG and HTML written for
+the Hoppi, Expertly (a template since removed; its robot and dollar sign stay
+in the palette), Roamo, Formpal, Sunup, Wishmint, Lavish, Postie, Hummi,
+Signsy, Traceberry, Paylark, Umdo, Parsnap, Tenpost, Askadeck, Gabwise, Kinloom,
+Kanapon, Repwell, Snugmallow, Propfern and Clacksum templates, rendered to PNG
+and trimmed, and 3D scenes written for the Owedly, Lullquilt and Clacksum
+templates). The
+Repwell line art (line-art-kettlebell-swing, line-art-overhead-press,
+line-art-flex, line-art-kettlebell and line-art-dumbbell) is drawn path by path
+in SVG, not traced, as are the Snugmallow marshmallows (mascot-mallow-*), the
+Propfern ball stickers (sticker-basketball, sticker-american-football,
+sticker-baseball and sticker-hockey-puck) and the Clacksum key taken apart
+(line-art-key-switch). The Lullquilt sleeper in bed
+(mascot-sleeper-in-bed) and sleepy moon (object-sleepy-moon) are 3D scenes
+built in code and rendered with three.js (MIT License) in headless Chrome; the
+quilt's print is drawn in code. The Clacksum calculators
+(object-calculator-cream, object-calculator-midnight, object-calculator-sage)
+and keys (object-keycap-orange, object-keycap-cream) are made the same way;
+their key legends are set in Space Grotesk (SIL Open Font License).
+The Signsy signer, the people in Line art, the Lullquilt sleeper, the Gabwise heads and the Kinloom
+avatars are invented cartoon people, not likenesses of anyone. The Umdo box
+robot, the Gabwise chat bubbles, the Snugmallow marshmallows and the Kanapon daruma are invented characters;
+the daruma is drawn after the traditional Japanese doll of that name. None of
+it is stock or traced. The Owedly coins, coin pile, scales, money bag, receipt,
+party popper and flying cash (object-coin-claim to object-coin-emerald-edge,
+object-coins-gold-pile, object-scales-gold, object-money-bag, object-receipt,
+object-party-popper and object-winged-cash) are 3D models built in code and
+rendered with three.js (MIT License); the pile's coins were dropped and settled
+with the Rapier physics engine (Apache License 2.0), which is not part of this
+repository. Their "$" is the glyph of Outfit, and the banknote is an invented
+design, not real currency. The lilac clay objects (object-clay-arrow,
+object-clay-coin, object-clay-robot, object-clay-puzzle, object-clay-bubble,
+object-clay-percent and object-clay-shield), the chrome lips, heart and
+sparkle (object-chrome-lips, object-chrome-heart and object-chrome-sparkle)
+and the pearl heart (object-heart-pearl) are 3D models built in code for the
+Plumfolio and Lulu templates and rendered with Blender's Cycles renderer
+(Blender is under the GNU GPL, which puts no terms on the pictures it
+renders). Their dollar sign and percent sign are built from rods and rings,
+not taken from a font. The glossy blue to orange objects (object-gloss-dollar,
+object-gloss-arrow, object-gloss-ring, object-gloss-ribbon and
+object-gloss-orb) and the glossy robot (mascot-gloss-bot and
+mascot-gloss-bot-head) are built and rendered the same way for the Loopmate
+template. That dollar sign is drawn from two arcs and two bars, and the robot
+is an invented character. The gold bells (object-bell-gold and
+object-bell-gold-swing), the chrome repeat arrows (object-chrome-repeat) and
+the running shoe (object-sneaker, and sticker-sneaker, the same render on a
+white die-cut edge grown from its own outline) are built and rendered the
+same way for the Dingly and Peakready templates. The bell is turned from a
+hand-written outline, and the shoe is an invented design with no maker's
+marks. The Pixel art group (pixel-cloud-1 to pixel-cloud-3,
+pixel-cloud-bank, pixel-tree-round, pixel-tree-tall, pixel-hedge, pixel-house
+and pixel-dove) is drawn cell by cell in code for the Dingly template. The pictures on the Hushwave screens (the marbled
+colour, the ocean, the ridges, the sunflower head and the spiral of coloured
+marks) are generated in code, with no photo in them. The app icons in 3D objects
+are invented designs, not the icons of real apps. Three cards build on library
+photos from section 1: card-person.png is girls-as622285813 in black and white,
+and card-dance.png and card-yourself.png use guys-as211660510 and
+girls-as608612382 as one-colour silhouettes. The Sketches group is made from
+section 1 photos only: sketch-portrait-1 to -7 are pencil-sketch versions of
+girls-as568002174, girls-as608612382, guys-as476183094, education-as436829852,
+girls-as622285813, guys-as488088494 and education-as268560315, in that order,
+and sketch-painted-1 to -3 are painted versions of girls-as479330034,
+guys-as211660510 and guys-as299117684. Lettering in the cards and stickers
+uses Google Fonts under the SIL Open Font License (Anton, Bangers, Caveat,
+Luckiest Guy, Permanent Marker, Playfair Display, Shrikhand, Alfa Slab One,
+Abril Fatface, Pacifico, Inter, Inter Tight), which allows pictures made with
+the fonts. The emoji in the template screens and the Emoji group are Noto
+Color Emoji, saved as PNG. The font is under the SIL Open Font License, and
+the same artwork is published under the Apache License 2.0 in Google's
+noto-emoji repository. The
+Dollar sign is the "$" of Outfit, a Google Font under the SIL Open Font
+License, which allows pictures made with the font. The flag stickers draw the
+public national flag designs of the United States, the United Kingdom and
+Canada.
+
+The Sun, Winking sun, Alarm clock and Warm glow entries point at the files the
+Sunup templates already ship in `public/data/projects/` rather than at copies,
+so projects made from those templates keep their pictures.

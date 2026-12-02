@@ -57,6 +57,10 @@ export interface DockHandlers {
   onUpdateElementById: (elementId: string, updates: Partial<ArtboardElement>) => void;
   onStudioLive?: StudioLiveHandler;
   onTranslateElement: (elementId: string) => void;
+  /** Take a screenshot from the running simulator or emulator into this frame, or open Capture on it. */
+  onCaptureScreenshot: (elementId: string) => void;
+  /** Cut the image element's picture out in place (src/lib/cutout). */
+  onRemoveImageBackground: (elementId: string) => void;
   onUpdateArtboardDetails: (updates: Partial<ArtboardState>, scope?: 'board' | 'all') => void;
   onResetLocaleField: (field: LocalizableField) => void;
   onToggleLocaleDetach: (keys: DetachableKey[], detach: boolean) => void;
@@ -76,6 +80,8 @@ export interface DockHandlers {
   /** Free one group the Layers panel points at, selected or not. */
   onUngroupById: (groupId: string) => void;
   onRenameGroup: (groupId: string, name: string) => void;
+  /** The eye in the Layers list: one layer, or every layer of a group at once. */
+  onSetLayersHidden: (elementIds: string[], hidden: boolean) => void;
   /** A layer dragged to a new place in the Layers list, and into or out of a group. */
   onDropLayer: (
     elementId: string,
@@ -97,7 +103,6 @@ export interface DockHandlers {
   onAgentSetAgent: (agent: AgentKind) => void;
   onAgentSetCodexModel: (model: string) => void;
   onAgentSetCodexEffort: (effort: CodexEffortChoice) => void;
-  onAgentHide: () => void;
   onAgentOpenChat: (chatId: string) => void;
   onAgentDeleteChat: (chatId: string) => void;
   onAgentOpenLink: (url: string) => void;
@@ -235,7 +240,11 @@ export function RightDockPanels({
               onUpdateElementById={handlers.onUpdateElementById}
               onStudioLive={handlers.onStudioLive}
               onTranslateElement={handlers.onTranslateElement}
+              translationAvailable={data.translationAvailable}
+              onCaptureScreenshot={handlers.onCaptureScreenshot}
+              onRemoveImageBackground={handlers.onRemoveImageBackground}
               activeArtboardDetails={data.activeArtboardDetails}
+              onIconBoard={data.onIconBoard}
               onUpdateArtboardDetails={handlers.onUpdateArtboardDetails}
               activeLocale={data.activeLocale}
               baseLocale={data.baseLocale}
@@ -304,7 +313,6 @@ export function RightDockPanels({
                 onSetAgent: handlers.onAgentSetAgent,
                 onSetCodexModel: handlers.onAgentSetCodexModel,
                 onSetCodexEffort: handlers.onAgentSetCodexEffort,
-                onHide: handlers.onAgentHide,
                 onOpenChat: handlers.onAgentOpenChat,
                 onDeleteChat: handlers.onAgentDeleteChat,
                 onOpenLink: handlers.onAgentOpenLink,
@@ -390,6 +398,7 @@ export function RightDockPanels({
               onUngroupElements={handlers.onUngroupElements}
               onUngroupById={handlers.onUngroupById}
               onRenameGroup={handlers.onRenameGroup}
+              onSetLayersHidden={handlers.onSetLayersHidden}
               onDropLayer={handlers.onDropLayer}
               activeArtboardName={data.activeArtboardName}
               activeLocale={data.activeLocale}

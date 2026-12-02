@@ -44,6 +44,14 @@ export class TauriHarness {
     return this.read<TauriWrittenFile>('files');
   }
 
+  /** The last PNG the app asked the shell to write, as base64, or null. */
+  async lastPng(): Promise<{ path: string; base64: string } | null> {
+    if (!this.enabled) return null;
+    return this.page.evaluate(
+      () => (window as unknown as { __E2E_TAURI__?: { lastPng?: { path: string; base64: string } } }).__E2E_TAURI__?.lastPng ?? null
+    );
+  }
+
   /** URLs handed to the system browser via the opener plugin. */
   openedUrls(): Promise<string[]> {
     return this.read<string>('openedUrls');
@@ -124,6 +132,15 @@ export class TauriHarness {
       const state = (window as unknown as { __E2E_TAURI__?: { config: { errors: Record<string, string> } } }).__E2E_TAURI__;
       if (state) state.config.errors[arg.cmd] = arg.message;
     }, { cmd, message });
+  }
+
+  /** Let a command answer again after setError. */
+  async clearError(cmd: string): Promise<void> {
+    if (!this.enabled) return;
+    await this.page.evaluate((name) => {
+      const state = (window as unknown as { __E2E_TAURI__?: { config: { errors: Record<string, string> } } }).__E2E_TAURI__;
+      if (state) delete state.config.errors[name];
+    }, cmd);
   }
 
   /** Deliver an event as though the Rust side had emitted it. */

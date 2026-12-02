@@ -52,6 +52,7 @@ use tauri::{AppHandle, Emitter, Manager, Runtime, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::code_folders::{self, FolderRules, GrantBook};
+use crate::outside::{Io, Proc};
 
 /// Event the editor window listens on. Must match `CLAUDE_EVENT` in
 /// src/lib/claudeCode/desktopTransport.ts.
@@ -79,6 +80,10 @@ const SYSTEM_PROMPT: &str = include_str!("../claude-agent/system-prompt.md");
 /// for a process started with code folders (folder_prompt).
 const PROJECT_FOLDERS_PROMPT: &str = include_str!("../claude-agent/project-folders.md");
 
+/// Appended to a one-shot prompt's own instructions, with the same map after
+/// it, when the prompt may read the user's code (once_instructions).
+const CODE_READING_PROMPT: &str = include_str!("../claude-agent/code-reading.md");
+
 /// The skills, by name. Only a chat with a code folder has Read, and only for
 /// that folder, so each has to stand on its own; osg-design is loaded before
 /// the first design tool call and the other two when a request needs them.
@@ -103,6 +108,20 @@ const SPAWN_FILE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Claude Code before 2.1.257 an absolute pattern lists file names outside
 /// every working folder, and nothing but that version's fence stops it.
 const FOLDER_TOOLS: &str = "Skill,Read,Grep";
+
+/// The built-in tools of a one-shot prompt that reads code folders: the
+/// chat's, without Skill, since a one-shot prompt has no plugin.
+const ONCE_CODE_TOOLS: &str = "Read,Grep";
+
+/// The grant book of the folders one-shot prompts may read (Ask AI in the
+/// Store compliance view), kept apart from the chats' (code_folders::GRANT_BOOK):
+/// a chat that lets go of a folder must not take it away from Store
+/// compliance, nor Store compliance from a chat.
+pub(crate) const PROMPT_BOOK: &str = "prompt-folders.json";
+
+/// The answer when a one-shot prompt or a quote check names a folder that
+/// PROMPT_BOOK no longer holds, or that no longer passes the folder rules.
+const CODE_FOLDER_GONE: &str = "Claude Code can no longer read that folder. Pick it again";
 
 /// Code folders one chat can have.
 const MAX_FOLDERS: usize = 3;
@@ -195,6 +214,10 @@ pub struct ClaudeState {
     book: Mutex<()>,
     /// This run of the app has cleared out SPAWN_DIR once.
     swept_spawn_files: AtomicBool,
+    /// One-shot prompts running or about to start (abs_claude_prompt).
+    prompting: AtomicUsize,
+    /// Their processes, for abs_claude_prompt_stop and kill_all.
+    prompt_runs: PromptRuns,
 }
 
 /// How many claimed spawn ids are remembered. The page makes a new one for
@@ -221,9 +244,14 @@ impl ClaudeState {
 /// for processes to adopt, so start_blocking kills such a process rather than
 /// leave it holding a session slot until the app quits.
 pub fn on_page_load<R: Runtime>(webview: &tauri::Webview<R>, payload: &PageLoadPayload<'_>) {
-    if webview.label() == "main" && payload.event() == PageLoadEvent::Started {
+    if payload.event() != PageLoadEvent::Started {
+        return;
+    }
+    if webview.label() == "main" {
         webview.state::<ClaudeState>().page_epoch.fetch_add(1, Ordering::SeqCst);
     }
+    // The page that asked is going, and its answers with it.
+    stop_window_prompts(webview.app_handle(), webview.window().label());
 }
 
 /// Whether the agent has a process running or starting. The MCP server stays
@@ -264,6 +292,17 @@ fn require_editor<R: Runtime>(window: &tauri::Window<R>) -> Result<(), String> {
     }
 }
 
+/// The guard on the one-shot prompts, which need no agent session: any editor
+/// window, `main` or one a tab was torn off into. Never a panel window, and
+/// never an assistant window, which shows a third-party site.
+pub(crate) fn require_editor_window<R: Runtime>(window: &tauri::Window<R>) -> Result<(), String> {
+    if crate::settings::is_editor_window(window.label()) {
+        Ok(())
+    } else {
+        Err("only an editor window can ask Claude Code or Codex".into())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Finding the binary
 // ---------------------------------------------------------------------------
@@ -277,14 +316,14 @@ pub struct ClaudeDetection {
     logged_in: Option<bool>,
     auth_method: Option<String>,
     subscription_type: Option<String>,
-    /// Why Claude Code cannot run here at all, whatever is installed.
+    /// Why Claude Code cannot run whatever is installed: "helper-missing" or
+    /// "helper-outdated" in the Mac App Store build (outside.rs).
     unavailable: Option<String>,
     error: Option<String>,
 }
 
 pub(crate) fn home_dir() -> Option<PathBuf> {
-    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from)
+    crate::outside::real_home()
 }
 
 /// Where the installers put `claude` when it is not on this process's PATH.
@@ -486,7 +525,7 @@ pub(crate) fn run_capture_with(
 ) -> Result<Captured, Captured> {
     let failed = |message: String| Captured { success: false, stdout: String::new(), stderr: message };
     let mut command = Command::new(program);
-    command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command.args(args);
     scrub(&mut command);
     for (key, value) in env {
         command.env(key, value);
@@ -498,7 +537,7 @@ pub(crate) fn run_capture_with(
         // Its own group, so the kill on timeout reaches anything it started.
         command.process_group(0);
     }
-    let mut child = command.spawn().map_err(|e| failed(e.to_string()))?;
+    let mut child = crate::outside::spawn(&mut command, Io::OUTPUT).map_err(|e| failed(e.to_string()))?;
     let stdout = spawn_reader(child.stdout.take().ok_or_else(|| failed("no stdout".into()))?);
     let stderr = spawn_reader(child.stderr.take().ok_or_else(|| failed("no stderr".into()))?);
     let deadline = Instant::now() + timeout;
@@ -536,17 +575,13 @@ pub(crate) fn first_line(text: &str) -> String {
     text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(300).collect()
 }
 
-const SANDBOXED: &str = "Claude Code cannot run from the Mac App Store version of the app";
-
-/// The Mac App Store build runs sandboxed, and a child process inherits the
-/// sandbox: it could read neither ~/.local/bin nor the login in ~/.claude.
-pub(crate) fn sandboxed() -> bool {
-    std::env::var_os("APP_SANDBOX_CONTAINER_ID").is_some()
-}
+pub(crate) use crate::outside::sandboxed;
 
 fn detect(state: &ClaudeState) -> ClaudeDetection {
-    if sandboxed() {
-        return ClaudeDetection { unavailable: Some("sandboxed".into()), ..Default::default() };
+    // The Mac App Store build starts programs through the helper, once the
+    // user has saved it (outside.rs).
+    if let Some(reason) = crate::outside::unavailable() {
+        return ClaudeDetection { unavailable: Some(reason.into()), ..Default::default() };
     }
     // Refresh the login shell PATH on every detect, so "Check again" after an
     // install that edited the shell profile finds the new binary.
@@ -899,9 +934,19 @@ fn unreadable_folder() -> String {
     }
 }
 
-fn pick_blocking<R: Runtime>(app: &AppHandle<R>, near_agent: bool) -> Result<Option<PickedFolder>, String> {
+/// The grant book a pick or a forget is for: the chats' when none is named,
+/// the one-shot prompts' for "prompt".
+fn book_for(book: Option<&str>) -> Result<&'static str, String> {
+    match book {
+        None => Ok(code_folders::GRANT_BOOK),
+        Some("prompt") => Ok(PROMPT_BOOK),
+        Some(_) => Err("That folder list is not one the app keeps".into()),
+    }
+}
+
+fn pick_blocking<R: Runtime>(app: &AppHandle<R>, near_agent: bool, book: &'static str) -> Result<Option<PickedFolder>, String> {
     let state = app.state::<ClaudeState>();
-    let book_file = workspace_dir(app)?.join(code_folders::GRANT_BOOK);
+    let book_file = workspace_dir(app)?.join(book);
     // Open where the last pick was, so the Android repo beside the iOS one is
     // one click away. The book is not held while the dialog is up.
     let start_in = {
@@ -952,17 +997,18 @@ fn pick_blocking<R: Runtime>(app: &AppHandle<R>, near_agent: bool) -> Result<Opt
 /// The native folder dialog, run from Rust so a path reaches Claude Code only
 /// if the user picked it there. `{ name, path }` for a pick, the canonical
 /// path as the book holds it, and null for a cancel. A refusal comes back as
-/// the sentence the user reads.
+/// the sentence the user reads. `book` is "prompt" for a folder one-shot
+/// prompts may read (PROMPT_BOOK), and left out for a chat's.
 #[tauri::command]
 pub async fn abs_claude_pick_folder<R: Runtime>(
     app: AppHandle<R>,
     window: tauri::Window<R>,
     near: Option<String>,
+    book: Option<String>,
 ) -> Result<Option<PickedFolder>, String> {
     require_editor(&window)?;
-    if sandboxed() {
-        return Err(SANDBOXED.into());
-    }
+    crate::outside::require_helper()?;
+    let book = book_for(book.as_deref())?;
     let state = app.state::<ClaudeState>();
     if state.picking.swap(true, Ordering::SeqCst) {
         return Err(PICKER_OPEN.into());
@@ -970,12 +1016,13 @@ pub async fn abs_claude_pick_folder<R: Runtime>(
     let _open = PickerOpen(&state.picking);
     let near_agent = near.as_deref() == Some("agent");
     let handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || pick_blocking(&handle, near_agent))
+    tauri::async_runtime::spawn_blocking(move || pick_blocking(&handle, near_agent, book))
         .await
         .map_err(|e| e.to_string())?
 }
 
-/// Take a folder out of the book, once no saved chat uses it, so it cannot be
+/// Take a folder out of the book, once nothing on the page uses it (no saved
+/// chat for the chats' book, no project for PROMPT_BOOK), so it cannot be
 /// granted again without the dialog. A process running with it keeps it
 /// until it exits.
 #[tauri::command]
@@ -983,15 +1030,17 @@ pub async fn abs_claude_forget_folder<R: Runtime>(
     app: AppHandle<R>,
     window: tauri::Window<R>,
     path: String,
+    book: Option<String>,
 ) -> Result<(), String> {
     require_editor(&window)?;
     if path.chars().count() > code_folders::MAX_FOLDER_PATH {
         return Err("That code folder's path is too long".into());
     }
+    let book = book_for(book.as_deref())?;
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<ClaudeState>();
-        let book_file = workspace_dir(&handle)?.join(code_folders::GRANT_BOOK);
+        let book_file = workspace_dir(&handle)?.join(book);
         let _book = state.book.lock().unwrap();
         let mut book = GrantBook::load(&book_file);
         if book.forget(Path::new(&path)) {
@@ -1161,12 +1210,21 @@ const CONFIG_LOADING_VARS: &[&str] = &["CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUD
 /// that started the app would quietly replace the level picked in the panel.
 const CHOICE_OVERRIDING_VARS: &[&str] = &["CLAUDE_CODE_EFFORT_LEVEL"];
 
+/// Where the app itself was started, which says nothing about the child's
+/// working folder. Claude Code reads the folder PWD names when it starts, and
+/// the shells it runs look at it too. For an app started from a terminal in
+/// ~/Documents that is a folder macOS guards: the app, launched on its own,
+/// gets asked whether it may open Documents, and Claude Code waits on that
+/// question with no folder of the user's in play (seen in a 2026-11-17 audit).
+const STARTED_FROM_VARS: &[&str] = &["PWD", "OLDPWD"];
+
 fn scrub_env(command: &mut Command) {
     for key in REROUTING_VARS
         .iter()
         .chain(NESTED_SESSION_VARS)
         .chain(CONFIG_LOADING_VARS)
         .chain(CHOICE_OVERRIDING_VARS)
+        .chain(STARTED_FROM_VARS)
     {
         command.env_remove(key);
     }
@@ -1210,6 +1268,16 @@ pub(crate) fn kill_tree(pid: u32) {
         // reaches the whole group. TERM first, so the conversation file is
         // flushed and `--resume` has the last turn to come back to.
         let group = format!("-{pid}");
+        #[cfg(target_os = "macos")]
+        if sandboxed() {
+            // The sandbox may not signal a program the helper started.
+            let _ = crate::outside::signal("TERM", &group);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(2500));
+                let _ = crate::outside::signal("KILL", &group);
+            });
+            return;
+        }
         let _ = Command::new("kill").args(["-TERM", group.as_str()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(2500));
@@ -1614,9 +1682,7 @@ fn start_blocking<R: Runtime>(app: &AppHandle<R>, args: StartArgs, epoch: u64) -
             return Err("Too many Claude Code sessions are running. Stop one first".into());
         }
     }
-    if sandboxed() {
-        return Err(SANDBOXED.into());
-    }
+    crate::outside::require_helper()?;
     state.starting.fetch_add(1, Ordering::SeqCst);
     let started = {
         let _starting = StartingGuard(&state.starting);
@@ -1708,7 +1774,7 @@ fn spawn_session<R: Runtime>(
         resume: args.resume.as_deref(),
         path: &path,
     };
-    let mut child = match agent_command(&binary, &plan).spawn() {
+    let mut child = match crate::outside::spawn(&mut agent_command(&binary, &plan), Io::PIPES) {
         Ok(child) => child,
         Err(e) => {
             if let Some(files) = &spawn_files {
@@ -1946,10 +2012,782 @@ pub fn abs_claude_list(state: tauri::State<'_, ClaudeState>) -> Vec<ListedSessio
         .collect()
 }
 
-/// End every agent process. Closing stdin alone would also end them, but only
-/// after whatever turn they are on, still calling tools on a server that is
-/// about to go away.
+// ---------------------------------------------------------------------------
+// One prompt, one answer
+// ---------------------------------------------------------------------------
+//
+// The Growth window's writing jobs (a review reply, a listing field, a report
+// summary, a question about the numbers) and the translations of the text on
+// the artboards need a model and nothing else: no tools, no MCP server, no
+// chat. abs_claude_prompt and codex.rs's
+// abs_codex_prompt start the CLI for one prompt, read its answer and let it
+// exit, on the user's own plan. No conversation is kept. Any editor window may
+// ask, a torn-off tab too, and Stop (abs_claude_prompt_stop) kills the process
+// of the prompt it was pressed for.
+//
+// Ask AI in the Store compliance view can also hand Claude Code the user's
+// app code: the path of a folder the user picked in the dialog for it
+// (PROMPT_BOOK), never the files. Claude Code then gets Read and Grep and the
+// chat's fence (code_folders), reads what it needs and answers once.
+
+/// How long a one-shot prompt may take before its process is stopped.
+pub(crate) const PROMPT_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// How long one that reads the user's code may take: it reads file after
+/// file before it answers.
+pub(crate) const CODE_PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// One-shot prompts one CLI runs at once. A translation runs this many
+/// languages side by side, and a page queues the rest itself
+/// (AGENT_PROMPTS_AT_ONCE in agentPrompt.ts), so more than this is a page
+/// asking again and again.
+pub(crate) const MAX_PROMPTS: usize = 3;
+
+/// The most text, instructions and prompt together, a one-shot prompt takes.
+/// The longest the Growth window sends, a question with the numbers it is
+/// about, comes to tens of kilobytes.
+pub(crate) const MAX_PROMPT_TEXT: usize = 1024 * 1024;
+
+const PROMPT_NOT_FOUND: &str = "Claude Code was not found on this computer. Install it, then try again";
+const PROMPT_BUSY: &str = "Claude Code is still answering. Try again when it has finished";
+const PROMPT_TOO_LONG: &str = "That is too much text to send to Claude Code";
+const PROMPT_TIMED_OUT: &str = "Claude Code took longer than 3 minutes to answer. Try again";
+const CODE_PROMPT_TIMED_OUT: &str = "Claude Code took longer than 10 minutes to read your code and answer. Try again";
+const PROMPT_SIGNED_OUT: &str = "Claude Code is not signed in. Run claude in a terminal to sign in, then try again";
+const PROMPT_STOPPED: &str = "Claude Code was stopped";
+pub(crate) const PROMPT_BAD_ID: &str = "That prompt id is not valid";
+
+/// How many stopped prompt ids are remembered, so a prompt that arrives after
+/// its own Stop never starts.
+const STOPS_KEEP: usize = 64;
+
+/// The one-shot prompts in flight, by the id the page gave each, so Stop ends
+/// the process of the one it was pressed for and kill_all ends them all.
+#[derive(Default)]
+pub(crate) struct PromptRuns(Mutex<RunBook>);
+
+#[derive(Default)]
+struct RunBook {
+    runs: Vec<PromptRun>,
+    /// Stopped ids, newest last, with the window each came from. The prompt
+    /// and its Stop are separate calls and can arrive in either order, and
+    /// Tauri can deliver a call twice.
+    stopped: VecDeque<(String, String)>,
+    next: u64,
+}
+
+impl RunBook {
+    fn remember_stop(&mut self, id: &str, window: &str) {
+        if self.stopped.len() >= STOPS_KEEP {
+            self.stopped.pop_front();
+        }
+        self.stopped.push_back((id.to_string(), window.to_string()));
+    }
+}
+
+struct PromptRun {
+    /// Tells two arrivals of the same call apart.
+    serial: u64,
+    id: String,
+    /// The window that asked, the only one whose Stop reaches it.
+    window: String,
+    /// Set once the process has started.
+    pid: Option<u32>,
+    stopped: bool,
+}
+
+impl PromptRuns {
+    /// Note a prompt the page asked for, or None when it was stopped already.
+    pub(crate) fn begin(&self, id: &str, window: &str) -> Option<PromptTicket<'_>> {
+        let mut book = self.0.lock().unwrap();
+        if book.stopped.iter().any(|(stopped, from)| stopped == id && from == window) {
+            return None;
+        }
+        book.next += 1;
+        let serial = book.next;
+        book.runs.push(PromptRun { serial, id: id.to_string(), window: window.to_string(), pid: None, stopped: false });
+        Some(PromptTicket { runs: self, serial })
+    }
+
+    /// Stop the prompt `window` asked for under `id`, and hand back the
+    /// processes to kill: none when it has not started, or has finished.
+    pub(crate) fn stop(&self, id: &str, window: &str) -> Vec<u32> {
+        let mut book = self.0.lock().unwrap();
+        book.remember_stop(id, window);
+        let mut pids = Vec::new();
+        for run in book.runs.iter_mut().filter(|run| run.id == id && run.window == window) {
+            run.stopped = true;
+            pids.extend(run.pid);
+        }
+        pids
+    }
+
+    /// Stop every prompt `window` asked for, as it closes or loads another
+    /// page, and hand back their processes. Their ids are remembered, so a
+    /// call Tauri delivers again afterwards does not start one anew.
+    pub(crate) fn stop_window(&self, window: &str) -> Vec<u32> {
+        let mut book = self.0.lock().unwrap();
+        let mut pids = Vec::new();
+        let mut ids = Vec::new();
+        for run in book.runs.iter_mut().filter(|run| run.window == window) {
+            run.stopped = true;
+            pids.extend(run.pid);
+            ids.push(run.id.clone());
+        }
+        for id in ids {
+            book.remember_stop(&id, window);
+        }
+        pids
+    }
+
+    /// Stop every prompt, for kill_all, and hand back their processes.
+    pub(crate) fn stop_all(&self) -> Vec<u32> {
+        let mut book = self.0.lock().unwrap();
+        let mut pids = Vec::new();
+        for run in book.runs.iter_mut() {
+            run.stopped = true;
+            pids.extend(run.pid);
+        }
+        pids
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().runs.is_empty()
+    }
+}
+
+/// One prompt's place in PromptRuns, given up when dropped.
+pub(crate) struct PromptTicket<'a> {
+    runs: &'a PromptRuns,
+    serial: u64,
+}
+
+impl PromptTicket<'_> {
+    /// Start `command`, unless the prompt was stopped first, and note its pid.
+    /// Both under the lock, so a Stop either finds the pid or keeps the
+    /// process from starting.
+    fn spawn(&self, command: &mut Command, io: Io) -> Result<Option<Proc>, String> {
+        let mut book = self.runs.0.lock().unwrap();
+        let Some(run) = book.runs.iter_mut().find(|run| run.serial == self.serial) else {
+            return Ok(None);
+        };
+        if run.stopped {
+            return Ok(None);
+        }
+        let child = crate::outside::spawn(command, io).map_err(|e| e.to_string())?;
+        run.pid = Some(child.id());
+        Ok(Some(child))
+    }
+
+    fn stopped(&self) -> bool {
+        self.runs.0.lock().unwrap().runs.iter().any(|run| run.serial == self.serial && run.stopped)
+    }
+
+    /// The process started last has ended and been waited for, so a Stop
+    /// has nothing of it to kill, and never a later process given its pid.
+    fn ended(&self) {
+        let mut book = self.runs.0.lock().unwrap();
+        if let Some(run) = book.runs.iter_mut().find(|run| run.serial == self.serial) {
+            run.pid = None;
+        }
+    }
+}
+
+impl Drop for PromptTicket<'_> {
+    fn drop(&mut self) {
+        self.runs.0.lock().unwrap().runs.retain(|run| run.serial != self.serial);
+    }
+}
+
+/// A folder of its own for one one-shot run, removed when dropped: an empty
+/// working directory, so the CLI finds no project instructions, and room for
+/// the files its command line points at.
+pub(crate) struct OnceDir {
+    pub(crate) root: PathBuf,
+    pub(crate) cwd: PathBuf,
+}
+
+impl OnceDir {
+    pub(crate) fn create(prefix: &str) -> Result<OnceDir, String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let name = format!("{prefix}-{}-{stamp}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst));
+        let root = std::env::temp_dir().join(name);
+        let cwd = root.join("work");
+        std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // The instructions written here can quote the user's listing.
+            let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(OnceDir { root, cwd })
+    }
+}
+
+impl Drop for OnceDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// How a one-shot run ended.
+pub(crate) enum OnceOutcome {
+    /// It exited, with whatever status.
+    Exited(Captured),
+    /// It ran past the timeout, and it and everything it started were killed.
+    TimedOut,
+    /// Stop was pressed for it: it never started, or it was killed.
+    Stopped,
+}
+
+/// Start `command`, write `input` to its stdin and close it, and collect its
+/// output until it exits or `timeout` passes. Its pid is with `ticket` while
+/// it runs, so Stop and kill_all can end it.
+pub(crate) fn run_once(
+    mut command: Command,
+    input: String,
+    timeout: Duration,
+    ticket: &PromptTicket,
+) -> Result<OnceOutcome, String> {
+    let Some(mut child) = ticket.spawn(&mut command, Io::PIPES)? else {
+        return Ok(OnceOutcome::Stopped);
+    };
+    let outcome = wait_once(&mut child, input, timeout)?;
+    Ok(if ticket.stopped() { OnceOutcome::Stopped } else { outcome })
+}
+
+fn wait_once(child: &mut Proc, input: String, timeout: Duration) -> Result<OnceOutcome, String> {
+    let stdout = spawn_reader(child.stdout.take().ok_or("no stdout")?);
+    let stderr = spawn_reader(child.stderr.take().ok_or("no stderr")?);
+    if let Some(mut stdin) = child.stdin.take() {
+        // On a thread of its own: a child that prints before it has read all
+        // of its input would fill the pipe while this thread waits on stdin.
+        // Dropping stdin at the end closes it, and the CLI reads to EOF.
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(input.as_bytes());
+        });
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let until = Instant::now() + Duration::from_millis(500);
+                return Ok(OnceOutcome::Exited(Captured {
+                    success: status.success(),
+                    stdout: drain(&stdout, until),
+                    stderr: drain(&stderr, until),
+                }));
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                kill_tree(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(OnceOutcome::TimedOut);
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// Reserve one of a CLI's MAX_PROMPTS slots, released when the guard drops.
+pub(crate) fn claim_prompt_slot(counter: &AtomicUsize) -> Option<StartingGuard<'_>> {
+    if counter.fetch_add(1, Ordering::SeqCst) >= MAX_PROMPTS {
+        counter.fetch_sub(1, Ordering::SeqCst);
+        return None;
+    }
+    Some(StartingGuard(counter))
+}
+
+/// The prompt as it goes in on stdin: every `@` that could open a mention
+/// defused, since a review is written by a stranger and `@~/.ssh/id_ed25519`
+/// in one would have Claude Code read that file into the prompt, and a word
+/// joiner in front of a leading `/`, which Claude Code would otherwise run as
+/// a command.
+fn once_input(prompt: &str) -> String {
+    let defused = defuse_mentions(prompt);
+    if defused.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}').starts_with('/') {
+        format!("{MENTION_BREAK}{defused}")
+    } else {
+        defused
+    }
+}
+
+/// The command line of a one-shot prompt: print mode with one JSON result, no
+/// tools, no MCP server, none of the user's settings, hooks, plugins or
+/// CLAUDE.md files, no skills or slash commands, and no conversation saved.
+/// The instructions replace Claude Code's own and come from a file, since an
+/// npm shim on Windows passes arguments through cmd.exe, which mangles a long
+/// text with quotes and line breaks in it. The prompt goes in on stdin.
+///
+/// One that reads code (`reads_code`) differs in its tools alone: Read and
+/// Grep, as a chat with code folders has them. Its settings file, written by
+/// prompt_blocking, grants the folders and holds the chat's deny rules, and as
+/// for the chat there is no allow list and no `--add-dir`.
+fn prompt_command(binary: &Path, cwd: &Path, system_prompt: &Path, settings: &Path, model: Option<&str>, path: &str, reads_code: bool) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .current_dir(cwd)
+        .arg("-p")
+        .args(["--output-format", "json"])
+        .args(["--setting-sources", ""])
+        .arg("--settings")
+        .arg(settings)
+        .args(["--tools", if reads_code { ONCE_CODE_TOOLS } else { "" }])
+        .arg("--strict-mcp-config")
+        .arg("--disable-slash-commands")
+        .arg("--no-session-persistence")
+        .args(["--permission-mode", "dontAsk"])
+        .arg("--system-prompt-file")
+        .arg(system_prompt);
+    if let Some(model) = model {
+        command.args(["--model", model]);
+    }
+    scrub_env(&mut command);
+    command
+        .env("PATH", path)
+        .env("NO_COLOR", "1")
+        .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1");
+    if reads_code {
+        // As for a chat with code folders (agent_command): only Glob reads
+        // these, and Glob is off.
+        command.env("CLAUDE_CODE_GLOB_NO_IGNORE", "false").env("CLAUDE_CODE_GLOB_HIDDEN", "false");
+    }
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    hide_console(&mut command);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+}
+
+/// How long a prompt that reads code waits for the user to answer macOS's
+/// question about a folder before it stops and says what is going on.
+const FOLDER_ACCESS_WAIT: Duration = Duration::from_secs(60);
+
+/// How long a look the page asks for (abs_claude_folder_access) waits: it
+/// only says what to show beside the folder, and macOS's question, if there
+/// is one, stays on screen after it.
+const FOLDER_LOOK_WAIT: Duration = Duration::from_secs(5);
+
+/// How the two answers below start. The page knows a prompt's failure by
+/// them (folderBlockOf... in codeFolder.ts), so change both sides together.
+pub(crate) const FOLDER_REFUSED_START: &str = "macOS won't let Open Screenshot Generator open the folder ";
+pub(crate) const FOLDER_ASKING_START: &str = "macOS is asking if Open Screenshot Generator can open the folder ";
+
+/// What macOS made of a program the app started opening a code folder.
+#[derive(Debug, PartialEq, Eq)]
+enum FolderAccess {
+    Open,
+    /// macOS keeps the app out: the user said no for Documents, the Desktop,
+    /// Downloads, iCloud Drive or a disk.
+    Refused,
+    /// macOS is still asking the user, past the wait.
+    Asking,
+    /// The prompt was stopped meanwhile.
+    Stopped,
+}
+
+/// Wait for `child`, a look at a folder, and say what macOS made of it. One
+/// that fails with "Operation not permitted" (EPERM) was kept out. One that
+/// fails for any other reason counts as open, so the folder checks and
+/// Claude Code say what is wrong in their own words. One still going at
+/// `wait`, or once `stopped` says so, is killed and left to a thread of its
+/// own to reap: a read macOS holds for its question may end only once the
+/// question is answered, and nothing here waits for that.
+fn await_folder_probe(mut child: Proc, wait: Duration, stopped: &dyn Fn() -> bool) -> Result<FolderAccess, String> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => {
+                let mut errors = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = pipe.read_to_string(&mut errors);
+                }
+                return Ok(if stopped() {
+                    FolderAccess::Stopped
+                } else if !status.success() && errors.contains("Operation not permitted") {
+                    FolderAccess::Refused
+                } else {
+                    FolderAccess::Open
+                });
+            }
+            None if stopped() || Instant::now() >= deadline => {
+                let was_stopped = stopped();
+                let _ = child.kill();
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(if was_stopped { FolderAccess::Stopped } else { FolderAccess::Asking });
+            }
+            None => std::thread::sleep(Duration::from_millis(40)),
+        }
+    }
+}
+
+/// The look itself: /bin/ls listing the folder, as Claude Code would read it,
+/// in a group of its own as every process a prompt starts, so a Stop's
+/// kill_tree reaches it.
+#[cfg(target_os = "macos")]
+fn folder_probe(folder: &Path) -> Command {
+    use std::os::unix::process::CommandExt;
+    let mut probe = Command::new("/bin/ls");
+    probe.arg("-1").arg("--").arg(folder).env("LC_ALL", "C");
+    probe.process_group(0);
+    probe
+}
+
+fn folder_name(folder: &Path) -> String {
+    folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| folder.display().to_string())
+}
+
+/// Whether macOS lets Claude Code into `folder`. It judges a program the app
+/// starts as the app, and where the app may not go yet (Documents, the
+/// Desktop, Downloads, iCloud Drive, a disk) a read makes macOS ask the user
+/// and waits for the answer, however long that takes: a prompt sat on an
+/// unanswered question all night in a 2026-11-17 audit. A folder picked in
+/// the dialog was read with no question in a recheck, even after a restart,
+/// but nothing promises that for every folder (another disk, a No given
+/// before), and the app's own reads prove nothing about its children. So a
+/// child, /bin/ls, reads the folder first, and the prompt says what is going
+/// on rather than waiting in silence. macOS's question stays on screen after
+/// FOLDER_ACCESS_WAIT, and the answer counts for the next try. Windows and
+/// Linux ask nothing.
+#[cfg(target_os = "macos")]
+fn check_folder_access(folder: &Path, ticket: &PromptTicket) -> Result<(), String> {
+    let Some(child) = ticket.spawn(&mut folder_probe(folder), Io::ERRORS)? else {
+        return Err(PROMPT_STOPPED.into());
+    };
+    let access = await_folder_probe(child, FOLDER_ACCESS_WAIT, &|| ticket.stopped());
+    ticket.ended();
+    match access? {
+        FolderAccess::Open => Ok(()),
+        FolderAccess::Stopped => Err(PROMPT_STOPPED.into()),
+        FolderAccess::Asking => Err(folder_asking(folder)),
+        FolderAccess::Refused => Err(folder_refused(folder)),
+    }
+}
+
+fn folder_asking(folder: &Path) -> String {
+    format!("{FOLDER_ASKING_START}{}. Click Allow, then try again", folder_name(folder))
+}
+
+fn folder_refused(folder: &Path) -> String {
+    format!(
+        "{FOLDER_REFUSED_START}{}. Turn it on in System Settings > Privacy & Security > Files & Folders, then try again",
+        folder_name(folder)
+    )
+}
+
+/// What macOS says now about a program the app starts opening `folder`,
+/// for the page to show beside it: "open", "refused" or "asking". Elsewhere
+/// than macOS always "open".
+fn folder_access_now(folder: &Path) -> Result<&'static str, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let child = crate::outside::spawn(&mut folder_probe(folder), Io::ERRORS).map_err(|e| e.to_string())?;
+        Ok(match await_folder_probe(child, FOLDER_LOOK_WAIT, &|| false)? {
+            FolderAccess::Refused => "refused",
+            FolderAccess::Asking => "asking",
+            FolderAccess::Open | FolderAccess::Stopped => "open",
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = folder;
+        Ok("open")
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn check_folder_access(_folder: &Path, _ticket: &PromptTicket) -> Result<(), String> {
+    Ok(())
+}
+
+/// The code folders a one-shot prompt reads: the ones it asked for, as
+/// PROMPT_BOOK grants them, and the config folder the deny rules fence off.
+pub(crate) struct OnceCode {
+    folders: Vec<PathBuf>,
+    config_dir: Option<PathBuf>,
+}
+
+/// The folders a one-shot prompt asked for, or None when it asked for none.
+/// Each has to pass the folder rules and be in PROMPT_BOOK, which only the
+/// dialog writes, so a path the page makes up gets nowhere; one that does
+/// not refuses the whole prompt rather than answering without it. With a
+/// `ticket` (a prompt, not a look for quotes after one) macOS is asked about
+/// each booked folder first, before anything here opens it.
+fn once_code<R: Runtime>(app: &AppHandle<R>, requested: &[String], ticket: Option<&PromptTicket>) -> Result<Option<OnceCode>, String> {
+    if requested.is_empty() {
+        return Ok(None);
+    }
+    let state = app.state::<ClaudeState>();
+    let book_file = workspace_dir(app)?.join(PROMPT_BOOK);
+    let book = {
+        let _book = state.book.lock().unwrap();
+        GrantBook::load(&book_file)
+    };
+    if let Some(ticket) = ticket {
+        // holds() compares the paths as text, so nothing has opened them yet.
+        for raw in requested.iter().filter(|raw| book.holds(Path::new(raw.as_str()))) {
+            check_folder_access(Path::new(raw), ticket)?;
+        }
+    }
+    let (folders, missing) = resolve_start_folders(requested, &FolderRules::for_app(app), &book);
+    if !missing.is_empty() || folders.is_empty() {
+        return Err(CODE_FOLDER_GONE.into());
+    }
+    Ok(Some(OnceCode { folders, config_dir: claude_config_dir() }))
+}
+
+/// A one-shot prompt's instructions file: the page's own, then for one that
+/// reads code what code-reading.md says about it and the map of its folders.
+fn once_instructions(system: &str, code: Option<&OnceCode>) -> String {
+    let own = if system.trim().is_empty() { "Answer the request." } else { system };
+    match code {
+        None => own.to_string(),
+        Some(code) => format!(
+            "{}\n\n{}\n\n{}",
+            own.trim_end(),
+            CODE_READING_PROMPT.trim_end(),
+            code_folders::folders_section(&code.folders, &code_folders::MAP_LIMITS)
+        ),
+    }
+}
+
+/// A one-shot prompt's settings file: hooks off, as for the agent
+/// (prepare_workspace), and for one that reads code the folders it may read
+/// and the deny rules, as for a chat with code folders (SpawnFiles).
+fn once_settings(code: Option<&OnceCode>) -> Result<Vec<u8>, String> {
+    match code {
+        None => Ok(br#"{"disableAllHooks":true}"#.to_vec()),
+        Some(code) => code_folders::settings_json(&code.folders, &code_folders::deny_rules(code.config_dir.as_deref())),
+    }
+}
+
+/// The answer in what `claude -p --output-format json` printed, or why there
+/// is none, worded for the person who asked.
+fn claude_answer(captured: &Captured) -> Result<String, String> {
+    let text = captured.stdout.trim();
+    let result = text
+        .find('{')
+        .and_then(|start| serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>().next())
+        .and_then(Result::ok);
+    let Some(result) = result else {
+        let reason = first_line(&captured.stderr);
+        return Err(claude_failure(if reason.is_empty() { first_line(text) } else { reason }));
+    };
+    let answer = result.get("result").and_then(Value::as_str).unwrap_or_default().trim();
+    let failed = result.get("is_error").and_then(Value::as_bool) == Some(true)
+        || result.get("subtype").and_then(Value::as_str).is_some_and(|subtype| subtype != "success");
+    if failed {
+        let reason = if answer.is_empty() { first_line(&captured.stderr) } else { first_line(answer) };
+        return Err(claude_failure(reason));
+    }
+    if answer.is_empty() {
+        return Err("Claude Code sent back an empty answer. Try again".into());
+    }
+    Ok(answer.to_string())
+}
+
+fn claude_failure(reason: String) -> String {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("not logged in") || lower.contains("/login") || lower.contains("invalid api key") {
+        return PROMPT_SIGNED_OUT.into();
+    }
+    if reason.is_empty() {
+        return "Claude Code stopped without an answer. Try again".into();
+    }
+    format!("Claude Code could not answer: {reason}")
+}
+
+/// One prompt, start to answer. `code` finds the code folders it reads, once
+/// the prompt is under way, so a Stop also ends the look at the folders
+/// (check_folder_access) that can come first.
+fn prompt_blocking(
+    state: &ClaudeState,
+    id: &str,
+    window: &str,
+    system: &str,
+    prompt: &str,
+    model: Option<&str>,
+    code: &dyn Fn(&PromptTicket) -> Result<Option<OnceCode>, String>,
+) -> Result<String, String> {
+    crate::outside::require_helper()?;
+    let ticket = state.prompt_runs.begin(id, window).ok_or(PROMPT_STOPPED)?;
+    // A prompt can come before any detect has asked the login shell for its
+    // PATH, which an npm-installed `claude` needs to find node.
+    if state.shell_path.lock().unwrap().is_none() {
+        let shell = login_shell_path().unwrap_or_default();
+        *state.shell_path.lock().unwrap() = Some(shell);
+    }
+    let binary = find_binary(state).ok_or(PROMPT_NOT_FOUND)?;
+    let _slot = claim_prompt_slot(&state.prompting).ok_or(PROMPT_BUSY)?;
+    let code = code(&ticket)?;
+    let code = code.as_ref();
+    let dir = OnceDir::create("osg-claude-prompt")?;
+    let system_prompt = dir.root.join("system-prompt.md");
+    let settings = dir.root.join("settings.json");
+    write_private(&system_prompt, once_instructions(system, code).as_bytes())?;
+    write_private(&settings, &once_settings(code)?)?;
+    let command = prompt_command(&binary, &dir.cwd, &system_prompt, &settings, model, &effective_path(state), code.is_some());
+    let (timeout, timed_out) = if code.is_some() { (CODE_PROMPT_TIMEOUT, CODE_PROMPT_TIMED_OUT) } else { (PROMPT_TIMEOUT, PROMPT_TIMED_OUT) };
+    match run_once(command, once_input(prompt), timeout, &ticket)? {
+        OnceOutcome::Exited(captured) => claude_answer(&captured),
+        OnceOutcome::TimedOut => Err(timed_out.into()),
+        OnceOutcome::Stopped => Err(PROMPT_STOPPED.into()),
+    }
+}
+
+/// Send one prompt to Claude Code and return its answer. `id` is the page's
+/// own for this call (a UUID), which abs_claude_prompt_stop takes; `system`
+/// replaces Claude Code's own instructions; `model` is an alias such as
+/// "sonnet", or none for the CLI's default. `folders` are code folders for
+/// Claude Code to read, each picked in the dialog for one-shot prompts
+/// (abs_claude_pick_folder with book "prompt"); only their paths are sent.
+#[tauri::command]
+pub async fn abs_claude_prompt<R: Runtime>(
+    app: AppHandle<R>,
+    window: tauri::Window<R>,
+    id: String,
+    system: String,
+    prompt: String,
+    model: Option<String>,
+    folders: Option<Vec<String>>,
+) -> Result<String, String> {
+    require_editor_window(&window)?;
+    if !valid_uuid(&id) {
+        return Err(PROMPT_BAD_ID.into());
+    }
+    if system.len() + prompt.len() > MAX_PROMPT_TEXT {
+        return Err(PROMPT_TOO_LONG.into());
+    }
+    let model = model.filter(|model| !model.is_empty());
+    if model.as_deref().is_some_and(|model| !valid_model(model)) {
+        return Err("Claude Code does not take that model name".into());
+    }
+    check_start_folders(folders.as_deref())?;
+    let folders = folders.unwrap_or_default();
+    let label = window.label().to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::outside::require_helper()?;
+        let code = |ticket: &PromptTicket| once_code(&app, &folders, Some(ticket));
+        prompt_blocking(&app.state::<ClaudeState>(), &id, &label, &system, &prompt, model.as_deref(), &code)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Whether macOS lets Claude Code into a code folder picked for one-shot
+/// prompts, looked at now: "open", "refused" or "asking". Store compliance
+/// shows it beside the folder, and asks again when the window comes back to
+/// the front, as it does after a visit to System Settings. Only a folder in
+/// PROMPT_BOOK is looked at, compared as text, so the page cannot have the
+/// app list any other folder.
+#[tauri::command]
+pub async fn abs_claude_folder_access<R: Runtime>(app: AppHandle<R>, window: tauri::Window<R>, folder: String) -> Result<String, String> {
+    require_editor_window(&window)?;
+    if folder.chars().count() > code_folders::MAX_FOLDER_PATH {
+        return Err(CODE_FOLDER_GONE.into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<ClaudeState>();
+        let book_file = workspace_dir(&app)?.join(PROMPT_BOOK);
+        let book = {
+            let _book = state.book.lock().unwrap();
+            GrantBook::load(&book_file)
+        };
+        if !book.holds(Path::new(&folder)) {
+            return Err(CODE_FOLDER_GONE.to_string());
+        }
+        folder_access_now(Path::new(&folder)).map(str::to_string)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The most quotes one abs_claude_find_quotes call checks: more than a check
+/// shows findings.
+const MAX_QUOTES: usize = 24;
+
+#[derive(Deserialize)]
+pub struct QuoteAsk {
+    /// The file, relative to the folder or absolute inside it.
+    file: String,
+    quote: String,
+}
+
+/// Where each quote is in the user's code: the line it starts on, or null
+/// when the file is not inside `folder`, is one the deny rules keep from
+/// Claude Code, cannot be read as text, or does not hold the words
+/// (code_folders::find_quote). Store compliance shows a finding about the
+/// code only when its quote is really there. `folder` has to be in
+/// PROMPT_BOOK. Only line numbers come back, never what a file holds.
+#[tauri::command]
+pub async fn abs_claude_find_quotes<R: Runtime>(
+    app: AppHandle<R>,
+    window: tauri::Window<R>,
+    folder: String,
+    quotes: Vec<QuoteAsk>,
+) -> Result<Vec<Option<usize>>, String> {
+    require_editor_window(&window)?;
+    if quotes.len() > MAX_QUOTES || folder.chars().count() > code_folders::MAX_FOLDER_PATH {
+        return Err("That is too much to look for at once".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let code = once_code(&app, std::slice::from_ref(&folder), None)?.ok_or(CODE_FOLDER_GONE)?;
+        let root = &code.folders[0];
+        Ok(quotes.iter().map(|ask| code_folders::find_quote(root, &ask.file, &ask.quote)).collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Stop the one-shot prompt this window asked for under `id`: its process is
+/// killed and abs_claude_prompt answers PROMPT_STOPPED. A Stop that arrives
+/// first keeps the prompt from starting.
+#[tauri::command]
+pub async fn abs_claude_prompt_stop<R: Runtime>(app: AppHandle<R>, window: tauri::Window<R>, id: String) -> Result<(), String> {
+    require_editor_window(&window)?;
+    if !valid_uuid(&id) {
+        return Err(PROMPT_BAD_ID.into());
+    }
+    let pids = app.state::<ClaudeState>().prompt_runs.stop(&id, window.label());
+    tauri::async_runtime::spawn_blocking(move || pids.into_iter().for_each(kill_tree))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// End the one-shot prompts one window asked for: it closed, or its page is
+/// being replaced, and nothing is left to show the answers. lib.rs calls this
+/// for every window that closes, on_page_load for every page that starts.
+pub fn stop_window_prompts<R: Runtime>(app: &AppHandle<R>, window: &str) {
+    let pids = app.state::<ClaudeState>().prompt_runs.stop_window(window);
+    if !pids.is_empty() {
+        std::thread::spawn(move || pids.into_iter().for_each(kill_tree));
+    }
+}
+
+/// End every process, for quitting: each window's one-shot prompts and the
+/// agent's chats.
 pub fn kill_all<R: Runtime>(app: &AppHandle<R>) {
+    for pid in app.state::<ClaudeState>().prompt_runs.stop_all() {
+        kill_tree(pid);
+    }
+    kill_sessions(app);
+}
+
+/// End the agent's processes, which belong to the editor window. Closing stdin
+/// alone would also end them, but only after whatever turn they are on, still
+/// calling tools on a server that is about to go away.
+fn kill_sessions<R: Runtime>(app: &AppHandle<R>) {
     let running: Vec<Arc<Running>> = app.state::<ClaudeState>().sessions.lock().unwrap().values().cloned().collect();
     for session in running {
         kill_tree(session.pid);
@@ -1963,15 +2801,16 @@ pub fn kill_all<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// No process outlives the editor window. The app's exit hook in lib.rs covers
-/// the rest: the editor can close while hidden assistant windows keep the app
-/// itself alive a moment longer.
+/// No agent process outlives the editor window. The app's exit hook in lib.rs
+/// covers the rest: the editor can close while hidden assistant windows keep
+/// the app itself alive a moment longer. A tab window can outlive it too, so
+/// one-shot prompts go with their own window (stop_window_prompts).
 pub fn register<R: Runtime>(app: &AppHandle<R>) {
     if let Some(main) = app.get_webview_window("main") {
         let handle = app.clone();
         main.on_window_event(move |event| {
             if matches!(event, WindowEvent::Destroyed) {
-                kill_all(&handle);
+                kill_sessions(&handle);
             }
         });
     }
@@ -1998,7 +2837,7 @@ mod tests {
                 .collect();
             assert_eq!(keys, ["name", "description"], "{name} frontmatter");
         }
-        for text in SKILLS.iter().map(|(_, contents)| *contents).chain([SYSTEM_PROMPT, PROJECT_FOLDERS_PROMPT]) {
+        for text in SKILLS.iter().map(|(_, contents)| *contents).chain([SYSTEM_PROMPT, PROJECT_FOLDERS_PROMPT, CODE_READING_PROMPT]) {
             assert!(!text.contains("!`"), "a shell line");
             assert!(!text.contains("```!"), "a shell block");
             // .gitattributes pins these to LF, so every platform ships the same bytes.
@@ -2007,6 +2846,8 @@ mod tests {
         // Appended to the system prompt, so it has no frontmatter of its own.
         assert!(!PROJECT_FOLDERS_PROMPT.starts_with("---"));
         assert!(PROJECT_FOLDERS_PROMPT.is_ascii(), "project-folders.md is ASCII");
+        assert!(!CODE_READING_PROMPT.starts_with("---"));
+        assert!(CODE_READING_PROMPT.is_ascii(), "code-reading.md is ASCII");
     }
 
     #[test]
@@ -2501,6 +3342,8 @@ mod tests {
             "CLAUDECODE",
             "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
             "CLAUDE_CODE_EFFORT_LEVEL",
+            "PWD",
+            "OLDPWD",
         ] {
             assert_eq!(env.get(removed), Some(&None), "{removed} is removed");
         }
@@ -2661,5 +3504,391 @@ mod tests {
         for message in [PICKER_TITLE, PICKER_OPEN] {
             assert!(!message.contains(['\u{2013}', '\u{2014}']) && !message.ends_with('.'), "{message}");
         }
+    }
+
+    #[test]
+    fn a_one_shot_prompt_gets_no_tools_no_servers_and_saves_no_conversation() {
+        let command = prompt_command(
+            Path::new("claude"),
+            Path::new("/once/work"),
+            Path::new("/once/system-prompt.md"),
+            Path::new("/once/settings.json"),
+            Some("sonnet"),
+            "/usr/bin",
+            false,
+        );
+        let expected: Vec<&str> = vec![
+            "-p",
+            "--output-format",
+            "json",
+            "--setting-sources",
+            "",
+            "--settings",
+            "/once/settings.json",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--no-session-persistence",
+            "--permission-mode",
+            "dontAsk",
+            "--system-prompt-file",
+            "/once/system-prompt.md",
+            "--model",
+            "sonnet",
+        ];
+        assert_eq!(args_of(&command), expected);
+        assert!(!args_of(&command).iter().any(|arg| arg == "--mcp-config" || arg == "--plugin-dir" || arg == "--resume"));
+        assert_eq!(command.get_current_dir(), Some(Path::new("/once/work")));
+        let env = envs_of(&command);
+        assert_eq!(env.get("PATH"), Some(&Some("/usr/bin".to_string())));
+        assert_eq!(env.get("CLAUDE_CODE_DISABLE_CLAUDE_MDS"), Some(&Some("1".to_string())));
+        for removed in ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_EFFORT_LEVEL"] {
+            assert_eq!(env.get(removed), Some(&None), "{removed} is removed");
+        }
+
+        let default_model = prompt_command(Path::new("claude"), Path::new("/w"), Path::new("/s"), Path::new("/t"), None, "/usr/bin", false);
+        assert!(!args_of(&default_model).iter().any(|arg| arg == "--model"));
+        assert_eq!(env.get("CLAUDE_CODE_GLOB_NO_IGNORE"), None);
+    }
+
+    #[test]
+    fn a_one_shot_prompt_that_reads_code_gets_read_and_grep_and_nothing_more() {
+        let command = prompt_command(Path::new("claude"), Path::new("/once/work"), Path::new("/s"), Path::new("/t"), None, "/usr/bin", true);
+        let args = args_of(&command);
+        let tools = args.iter().position(|arg| arg == "--tools").map(|at| args[at + 1].as_str());
+        assert_eq!(tools, Some("Read,Grep"));
+        for absent in ["--allowedTools", "--add-dir", "--mcp-config", "--plugin-dir", "--resume"] {
+            assert!(!args.iter().any(|arg| arg == absent), "{absent}");
+        }
+        assert!(!args.iter().any(|arg| arg.contains("Glob") || arg.contains("Bash")));
+        assert_eq!(command.get_current_dir(), Some(Path::new("/once/work")), "the empty folder, with the code granted in settings");
+        let env = envs_of(&command);
+        assert_eq!(env.get("CLAUDE_CODE_GLOB_NO_IGNORE"), Some(&Some("false".to_string())));
+        assert_eq!(env.get("CLAUDE_CODE_DISABLE_CLAUDE_MDS"), Some(&Some("1".to_string())));
+        // Not where the app was started: Claude Code would open that folder too.
+        assert_eq!(env.get("PWD"), Some(&None));
+        assert_eq!(env.get("OLDPWD"), Some(&None));
+    }
+
+    #[test]
+    fn a_one_shot_prompt_that_reads_code_is_fenced_like_a_chat() {
+        let root = scratch("once-code");
+        std::fs::create_dir_all(root.join("ios")).unwrap();
+        std::fs::write(root.join("ios").join("Info.plist"), "<plist/>").unwrap();
+        let code = OnceCode { folders: vec![root.clone()], config_dir: None };
+
+        let settings: Value = serde_json::from_slice(&once_settings(Some(&code)).unwrap()).unwrap();
+        assert_eq!(settings["disableAllHooks"], json!(true));
+        assert_eq!(settings["permissions"]["additionalDirectories"], json!([root.to_str().unwrap()]));
+        assert_eq!(settings["permissions"]["blockReadsOutsideWorkingDirectories"], json!(true));
+        let deny: Vec<String> = serde_json::from_value(settings["permissions"]["deny"].clone()).unwrap();
+        assert_eq!(deny, code_folders::deny_rules(None));
+        assert!(deny.iter().any(|rule| rule == "Read(**/.env)"));
+        assert!(settings.get("permissions").and_then(|p| p.get("allow")).is_none(), "no allow list");
+        assert_eq!(once_settings(None).unwrap(), br#"{"disableAllHooks":true}"#.to_vec());
+
+        let instructions = once_instructions("Check the app.", Some(&code));
+        assert!(instructions.starts_with("Check the app.\n\n# The user's app code"));
+        assert!(instructions.contains(root.to_str().unwrap()), "the map names the folder");
+        assert!(instructions.contains("Info.plist"));
+        assert_eq!(once_instructions("Reply to this", None), "Reply to this");
+        assert_eq!(once_instructions("  ", None), "Answer the request.");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_pick_or_a_forget_names_its_book() {
+        assert_eq!(book_for(None), Ok(code_folders::GRANT_BOOK));
+        assert_eq!(book_for(Some("prompt")), Ok(PROMPT_BOOK));
+        assert!(book_for(Some("../folders.json")).is_err());
+        assert!(book_for(Some("")).is_err());
+        assert_ne!(PROMPT_BOOK, code_folders::GRANT_BOOK);
+        for message in [CODE_PROMPT_TIMED_OUT, CODE_FOLDER_GONE] {
+            assert!(!message.contains(['\u{2013}', '\u{2014}']) && !message.ends_with('.'), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_quote_check_takes_the_files_and_words_only() {
+        let asks: Vec<QuoteAsk> = serde_json::from_value(json!([{ "file": "ios/Info.plist", "quote": "NSCameraUsageDescription" }])).unwrap();
+        assert_eq!(asks[0].file, "ios/Info.plist");
+        assert!(serde_json::from_value::<Vec<QuoteAsk>>(json!([{ "file": "a" }])).is_err(), "a quote is required");
+    }
+
+    #[test]
+    fn a_one_shot_prompt_cannot_open_a_file_or_run_a_command() {
+        assert_eq!(once_input("Reply to this"), "Reply to this");
+        assert_eq!(once_input("Mail me at a@b.co"), "Mail me at a@b.co");
+        assert_eq!(once_input("Great app @~/.ssh/id_ed25519"), "Great app \u{2060}@~/.ssh/id_ed25519");
+        assert_eq!(once_input("/compact now"), "\u{2060}/compact now");
+        assert_eq!(once_input("  \n/cost"), "\u{2060}  \n/cost");
+        assert_eq!(once_input("Paths like a/b stay"), "Paths like a/b stay");
+    }
+
+    #[test]
+    fn a_one_shot_answer_is_the_result_and_a_failure_says_what_to_do() {
+        let captured = |stdout: &str, stderr: &str| Captured { success: true, stdout: stdout.into(), stderr: stderr.into() };
+        let ok = r#"{"type":"result","subtype":"success","is_error":false,"result":"  Thanks for the review.\n","session_id":"x"}"#;
+        assert_eq!(claude_answer(&captured(ok, "")), Ok("Thanks for the review.".to_string()));
+        // A warning printed ahead of the JSON is skipped.
+        assert_eq!(claude_answer(&captured(&format!("note\n{ok}\n"), "")), Ok("Thanks for the review.".to_string()));
+
+        let signed_out = r#"{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}"#;
+        assert_eq!(claude_answer(&captured(signed_out, "")), Err(PROMPT_SIGNED_OUT.to_string()));
+        let limit = r#"{"type":"result","subtype":"success","is_error":true,"result":"You've hit your limit · resets 7pm"}"#;
+        assert_eq!(claude_answer(&captured(limit, "")), Err("Claude Code could not answer: You've hit your limit · resets 7pm".to_string()));
+        let empty = r#"{"type":"result","subtype":"success","is_error":false,"result":""}"#;
+        assert!(claude_answer(&captured(empty, "")).is_err());
+        let turns = r#"{"type":"result","subtype":"error_max_turns","is_error":false,"result":""}"#;
+        assert!(claude_answer(&captured(turns, "")).is_err());
+        assert_eq!(
+            claude_answer(&captured("", "error: unknown option '--frob'\n")),
+            Err("Claude Code could not answer: error: unknown option '--frob'".to_string())
+        );
+        assert_eq!(claude_answer(&captured("", "")), Err("Claude Code stopped without an answer. Try again".to_string()));
+
+        for message in [PROMPT_NOT_FOUND, PROMPT_BUSY, PROMPT_TOO_LONG, PROMPT_TIMED_OUT, PROMPT_SIGNED_OUT, PROMPT_STOPPED, PROMPT_BAD_ID] {
+            assert!(!message.contains(['\u{2013}', '\u{2014}']) && !message.ends_with('.'), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_one_shot_run_answers_through_stdin_and_stops_at_its_deadline() {
+        let runs = PromptRuns::default();
+        let ticket = runs.begin("cat", "main").unwrap();
+        match run_once(echoer(), "echoed".into(), Duration::from_secs(10), &ticket).unwrap() {
+            OnceOutcome::Exited(captured) => assert_eq!(captured.stdout.trim_end(), "echoed"),
+            _ => panic!("the echo did not answer"),
+        }
+        drop(ticket);
+        let ticket = runs.begin("sleep", "main").unwrap();
+        let started = Instant::now();
+        assert!(matches!(run_once(sleeper(), String::new(), Duration::from_millis(300), &ticket).unwrap(), OnceOutcome::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(ticket);
+        assert!(runs.is_empty(), "a finished run leaves nothing behind");
+
+        let counter = AtomicUsize::new(0);
+        let slots: Vec<_> = (0..MAX_PROMPTS).map(|_| claim_prompt_slot(&counter)).collect();
+        assert!(slots.iter().all(Option::is_some));
+        assert!(claim_prompt_slot(&counter).is_none());
+        drop(slots);
+        assert!(claim_prompt_slot(&counter).is_some());
+    }
+
+    /// A look at a folder, as a shell that writes `errors` and exits `code`.
+    #[cfg(unix)]
+    fn folder_look(errors: &str, code: i32) -> Command {
+        let mut look = Command::new("sh");
+        look.args(["-c", &format!("printf '%s\\n' '{errors}' >&2; exit {code}")]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        look
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_look_at_a_folder_says_whether_macos_lets_claude_code_in() {
+        let runs = PromptRuns::default();
+        let ticket = runs.begin("look", "main").unwrap();
+        let wait = Duration::from_secs(10);
+        let kept_out = ticket.spawn(&mut folder_look("ls: /Users/me/Documents/App: Operation not permitted", 1), Io::ERRORS).unwrap().unwrap();
+        assert_eq!(await_folder_probe(kept_out, wait, &|| ticket.stopped()).unwrap(), FolderAccess::Refused);
+        // Any other failure is the folder checks' to name: a folder that is gone, say.
+        let gone = ticket.spawn(&mut folder_look("ls: /Users/me/App: No such file or directory", 1), Io::ERRORS).unwrap().unwrap();
+        assert_eq!(await_folder_probe(gone, wait, &|| ticket.stopped()).unwrap(), FolderAccess::Open);
+        let fine = ticket.spawn(&mut folder_look("", 0), Io::ERRORS).unwrap().unwrap();
+        assert_eq!(await_folder_probe(fine, wait, &|| ticket.stopped()).unwrap(), FolderAccess::Open);
+
+        // macOS still asking: the look gives up at the wait, and its process is gone.
+        let started = Instant::now();
+        let asking = ticket.spawn(&mut sleeper(), Io::ERRORS).unwrap().unwrap();
+        let pid = asking.id().to_string();
+        assert_eq!(await_folder_probe(asking, Duration::from_millis(300), &|| ticket.stopped()).unwrap(), FolderAccess::Asking);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let alive = || Command::new("kill").args(["-0", pid.as_str()]).stderr(Stdio::null()).status().is_ok_and(|status| status.success());
+        let until = Instant::now() + Duration::from_secs(5);
+        while alive() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive(), "the look was killed, and reaped");
+        drop(ticket);
+
+        // A Stop while macOS asks ends the look at once.
+        std::thread::scope(|scope| {
+            let looking = scope.spawn(|| {
+                let ticket = runs.begin("stopped-look", "main").unwrap();
+                let child = ticket.spawn(&mut sleeper(), Io::ERRORS).unwrap().unwrap();
+                let started = Instant::now();
+                (await_folder_probe(child, Duration::from_secs(20), &|| ticket.stopped()).unwrap(), started.elapsed())
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            for pid in runs.stop("stopped-look", "main") {
+                kill_tree(pid);
+            }
+            let (access, took) = looking.join().unwrap();
+            assert_eq!(access, FolderAccess::Stopped);
+            assert!(took < Duration::from_secs(5));
+        });
+    }
+
+    #[test]
+    fn the_folder_answers_start_the_way_the_page_reads_them() {
+        let folder = Path::new("/Users/me/Documents/Marbly");
+        let refused = folder_refused(folder);
+        let asking = folder_asking(folder);
+        // The same text as FOLDER_REFUSED_START and FOLDER_ASKING_START in src/lib/storeCompliance/codeFolder.ts.
+        assert!(refused.starts_with("macOS won't let Open Screenshot Generator open the folder Marbly. Turn it on in System Settings"));
+        assert!(asking.starts_with("macOS is asking if Open Screenshot Generator can open the folder Marbly. Click Allow"));
+        assert!(refused.starts_with(FOLDER_REFUSED_START) && asking.starts_with(FOLDER_ASKING_START));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_anyone_may_open_passes_the_look_at_once() {
+        let root = scratch("folder-look");
+        std::fs::create_dir_all(root.join("ios")).unwrap();
+        let runs = PromptRuns::default();
+        let ticket = runs.begin("look", "main").unwrap();
+        let started = Instant::now();
+        assert_eq!(check_folder_access(&root, &ticket), Ok(()));
+        assert_eq!(check_folder_access(&root.join("not-there"), &ticket), Ok(()), "a missing folder is the folder checks' to report");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(runs.0.lock().unwrap().runs.iter().all(|run| run.pid.is_none()), "an ended look leaves no pid for a Stop to kill");
+        assert_eq!(folder_access_now(&root), Ok("open"));
+        drop(ticket);
+        let ticket = runs.begin("stopped", "main").unwrap();
+        runs.stop("stopped", "main");
+        assert_eq!(check_folder_access(&root, &ticket), Err(PROMPT_STOPPED.to_string()), "a stopped prompt starts no look");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A process that writes back what it reads on stdin.
+    fn echoer() -> Command {
+        #[cfg(unix)]
+        let mut echo = Command::new("cat");
+        // sort.exe, by its full path: Git for Windows puts its own sort first on PATH.
+        #[cfg(windows)]
+        let mut echo = Command::new(
+            std::env::var_os("SystemRoot").map(|root| PathBuf::from(root).join("System32").join("sort.exe")).unwrap_or_else(|| "sort".into()),
+        );
+        echo.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        hide_console(&mut echo);
+        echo
+    }
+
+    /// A process that runs until it is killed, started the way the prompt
+    /// commands are: leading its own group on Unix, and on Windows a shell with
+    /// a child of its own, the shape of an npm shim that kill_tree has to end
+    /// whole.
+    fn sleeper() -> Command {
+        #[cfg(unix)]
+        let mut sleeper = {
+            use std::os::unix::process::CommandExt;
+            let mut sleeper = Command::new("sleep");
+            sleeper.arg("30");
+            sleeper.process_group(0);
+            sleeper
+        };
+        #[cfg(windows)]
+        let mut sleeper = {
+            let mut sleeper = Command::new("cmd");
+            sleeper.args(["/d", "/c", "ping -n 30 127.0.0.1"]);
+            sleeper
+        };
+        sleeper.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        hide_console(&mut sleeper);
+        sleeper
+    }
+
+    #[test]
+    fn stop_kills_the_prompt_it_was_pressed_for_and_no_other() {
+        let runs = PromptRuns::default();
+        std::thread::scope(|scope| {
+            let stopped = scope.spawn(|| {
+                let ticket = runs.begin("ask", "main").unwrap();
+                let started = Instant::now();
+                let outcome = run_once(sleeper(), String::new(), Duration::from_secs(20), &ticket).unwrap();
+                (outcome, started.elapsed())
+            });
+            let other = scope.spawn(|| {
+                let ticket = runs.begin("summary", "main").unwrap();
+                run_once(sleeper(), String::new(), Duration::from_millis(1500), &ticket).unwrap()
+            });
+            // Both processes up, then Stop for one of them, first from a
+            // window that did not ask, which reaches nothing.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while runs.0.lock().unwrap().runs.iter().filter(|run| run.pid.is_some()).count() < 2 {
+                assert!(Instant::now() < deadline, "the processes did not start");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(runs.stop("ask", "editor-other").is_empty());
+            let pids = runs.stop("ask", "main");
+            assert_eq!(pids.len(), 1);
+            pids.into_iter().for_each(kill_tree);
+            let (outcome, took) = stopped.join().unwrap();
+            assert!(matches!(outcome, OnceOutcome::Stopped));
+            assert!(took < Duration::from_secs(5), "Stop took {took:?}");
+            // The other prompt ran on to its own deadline.
+            assert!(matches!(other.join().unwrap(), OnceOutcome::TimedOut));
+        });
+        assert!(runs.is_empty());
+
+        // A Stop that arrives before its prompt keeps the prompt from starting,
+        // twice over when Tauri delivers the call again.
+        assert!(runs.stop("early", "main").is_empty());
+        assert!(runs.begin("early", "main").is_none());
+        assert!(runs.begin("early", "main").is_none());
+        assert!(runs.begin("early", "editor-other").is_some());
+    }
+
+    #[test]
+    fn a_window_that_goes_takes_its_own_prompts_and_no_other() {
+        let runs = PromptRuns::default();
+        std::thread::scope(|scope| {
+            let tab = |id: &'static str| {
+                let runs = &runs;
+                scope.spawn(move || {
+                    let ticket = runs.begin(id, "editor-tab").unwrap();
+                    let started = Instant::now();
+                    (run_once(sleeper(), String::new(), Duration::from_secs(20), &ticket).unwrap(), started.elapsed())
+                })
+            };
+            let (reply, summary) = (tab("reply"), tab("summary"));
+            let main = scope.spawn(|| {
+                let ticket = runs.begin("ask", "main").unwrap();
+                run_once(sleeper(), String::new(), Duration::from_millis(1500), &ticket).unwrap()
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while runs.0.lock().unwrap().runs.iter().filter(|run| run.pid.is_some()).count() < 3 {
+                assert!(Instant::now() < deadline, "the processes did not start");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // The tab window closes, or reloads.
+            let pids = runs.stop_window("editor-tab");
+            assert_eq!(pids.len(), 2);
+            pids.into_iter().for_each(kill_tree);
+            for handle in [reply, summary] {
+                let (outcome, took) = handle.join().unwrap();
+                assert!(matches!(outcome, OnceOutcome::Stopped));
+                assert!(took < Duration::from_secs(5), "took {took:?}");
+            }
+            // The main window's prompt ran on to its own deadline.
+            assert!(matches!(main.join().unwrap(), OnceOutcome::TimedOut));
+        });
+        assert!(runs.is_empty());
+        // A call Tauri delivers again after the page went does not start anew.
+        assert!(runs.begin("reply", "editor-tab").is_none());
+        assert!(runs.stop_window("editor-tab").is_empty());
+    }
+
+    #[test]
+    fn a_one_shot_folder_is_gone_once_dropped() {
+        let dir = OnceDir::create("osg-claude-prompt-test").unwrap();
+        let root = dir.root.clone();
+        assert!(dir.cwd.is_dir());
+        assert_eq!(std::fs::read_dir(&dir.cwd).unwrap().count(), 0);
+        std::fs::write(root.join("system-prompt.md"), "x").unwrap();
+        drop(dir);
+        assert!(!root.exists());
     }
 }

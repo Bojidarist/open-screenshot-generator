@@ -10,6 +10,24 @@ CSS and JavaScript, with no build step or bundler
   hero preview and film dialog
 - `css/main.css` serves the other landing and legal pages. The homepage no longer
   loads `js/main.js` or `js/film.js`
+- The Reddit icon in the header of the homepage, the compare page and the
+  ratings page is `brand-reddit` from [Tabler Icons](https://tabler.io/icons)
+  3.54 (MIT license), drawn at the GitHub icon's stroke width. The project
+  column of the page footers and the support page link to
+  [r/openscrgen](https://www.reddit.com/r/openscrgen) too
+- `app-ratings-and-reviews.html` is the page for Growth's ratings and reviews in
+  the desktop app. It uses the homepage's `css/home.css`, `css/hero.css` and
+  `js/home.js`, plus `css/ratings-reviews.css` for its screenshot frames and
+  close-up cards
+- `compare.html` (URL `/compare`, linked from the homepage menu) puts Open
+  Screenshot Generator next to other screenshot tools: a price chart, one big
+  table, a card for each tool and the pages every answer came from. It uses the
+  homepage's `css/home.css`, `css/hero.css` and `js/home.js`, plus
+  `css/compare.css` and `js/compare.js`, which fades the tools that can't do
+  what a visitor picks and can show one tool next to ours. The table holds every
+  answer as a `data-v` value on its cell, and the script only reads them. When
+  a price or a feature changes, update the table, the tool's card, the price
+  chart and the date checked together
 - `privacy.html` and `terms.html` are the legal pages
 - `assets/img/` holds real exports and screenshots from the app. The homepage adds
   PNG copies from `docs/` and `public/` alongside the existing WebP imagery
@@ -17,10 +35,10 @@ CSS and JavaScript, with no build step or bundler
   describe the site for search engines and other readers
 - `vercel.json` sets the caching and security headers
 
-The homepage uses native scrolling and the normal cursor. Its hero shows the
-current editor and Agent dock. The silent 10 second preview pauses outside the
-viewport and stays still when reduced motion is requested. A visitor starts the
-32 second film through a native dialog with playback controls and captions
+The homepage uses native scrolling and the normal cursor. Its hero plays the
+92 second product film without sound. The preview pauses outside the viewport
+and stays still when reduced motion is requested. Watch with sound opens the
+same film in a native dialog with playback controls and captions
 
 Headings, feature copy, images, template links and FAQs are present in the HTML
 without JavaScript; the template and language examples show their initial state,
@@ -28,16 +46,21 @@ and the film link opens the MP4. Fonts load from Google Fonts
 
 ## Product footage
 
-`assets/video/launch-promo.mp4` is the 32 second film; `hero-editor-loop.mp4`
-is the silent 1920 by 840 preview. Their JPG posters keep the editor visible
-before playback, and `launch-promo.vtt` supplies the film captions
+`assets/video/feature-reel.mp4` is the 92 second film with its music, and
+`feature-reel-preview.mp4` is the same film without sound at a lower bitrate,
+for the hero. `feature-reel-poster.jpg` is the film's title frame, shown before
+playback, and `feature-reel.vtt` has the captions, which are the film's own
+on-screen words with its scene timings
 
-The visuals use current product captures from `promo/public/launch/`. The Agent
-dock uses an isolated example conversation, labelled on screen, with no live
-provider requests. The hero image is a rendered frame from that capture
+The film is the `PromoFeatures` composition. It follows a made up app, Juniper,
+and every screen in it is the real app. How it is filmed, cut to its music and
+rendered is in [promo/README.md](../promo/README.md), under the feature reel.
+The two MP4s are encoded from its render at CRF 23 (with sound) and CRF 29
+(without), converted to standard range H.264 with fast start
 
-Rebuild instructions, the original score and the Remotion compositions are
-listed in [promo/launch-README.md](../promo/launch-README.md)
+`launch-promo.mp4` and `hero-editor-loop.mp4`, the earlier 32 second film and
+the editor loop, are still in the folder but no page uses them. Their rebuild
+instructions are in [promo/launch-README.md](../promo/launch-README.md)
 
 ## Copy rules
 
@@ -99,9 +122,23 @@ Vercel redeploys on every push to `main` once the project is linked
 All page imagery comes from the app. The homepage's `product-editor.png`,
 `product-video.png`, `product-export.png` and `product-listing.png` are copies
 of the corresponding screenshots in `docs/`. Its three `showcase-*.png` files
-copy the Kassa, Scrappi and Pixara exports from `public/data/projects/previews/`;
-`example-finance-screen.png` comes from the Kassa template's app screens in
-`public/data/projects/`
+are 3000×1000 strips of the Kassa, Scrappi and Pixara templates. For a new
+showcase strip, run the app-screenshots skill's `compose-preview.js` with a
+`.png` output to render it at full size. The gallery JPEGs are up to 1400 px
+wide. `example-finance-screen.png` comes from the Kassa template's app screens
+in `public/data/projects/`.
+
+The ratings and reviews page uses `reviews-*.webp` and `og-ratings-reviews.png`.
+They are captures of Growth in the desktop build (WebKit, dark theme, with the
+e2e Tauri mock) showing the made up Juniper app from
+`tests/fixtures/growthSample.ts`, an invented competitor and reply drafts
+written for the capture. The page labels every one of them as an example. Each
+full window image comes in a 1x and a 2x width for `srcset`
+
+The download badges in `assets/img/badges/` are copies of the ones in
+[docs/badges/](../docs/badges/README.md), where their sources and rules are.
+The homepage shows them under the hero's button and the closing call to action,
+styled by `.store-intro` and `.store-badges` in `css/home.css`
 
 To refresh imagery, export from the app or capture new shots with the
 `app-screenshots` skill, then update the matching files in `assets/img/`.

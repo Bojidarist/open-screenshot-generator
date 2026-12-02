@@ -8,6 +8,39 @@ const path = require('path');
 const { launch, startBlankProject, sleep, exportArtboards, clickTab, dismissTipsDialog, waitForProjectFonts, APP_URL } = require('./lib');
 
 const TEMPLATES = [
+  { slug: 'clacksum-calculator', card: 'Clacksum Calculator', boards: 6 },
+  { slug: 'propfern-props', card: 'Propfern Player Props', boards: 5 },
+  { slug: 'snugmallow-meditation', card: 'Snugmallow Meditation', boards: 5 },
+  { slug: 'lullquilt-sleep', card: 'Lullquilt Sleep Tracker', boards: 5 },
+  { slug: 'repwell-fitness', card: 'Repwell Fitness', boards: 6 },
+  { slug: 'peakready-training', card: 'Peakready Athlete Training', boards: 6 },
+  { slug: 'dingly-reminders', card: 'Dingly Reminders', boards: 6 },
+  { slug: 'ringnote-calls', card: 'Ringnote Call Recorder', boards: 5 },
+  { slug: 'plumfolio-invest', card: 'Plumfolio Invest', boards: 5 },
+  { slug: 'echoline-recorder', card: 'Echoline Call Recorder', boards: 5 },
+  { slug: 'lulu-wingwoman', card: 'Lulu AI Wingwoman', boards: 5 },
+  { slug: 'hushwave-sleep', card: 'Hushwave Sleep', boards: 5 },
+  { slug: 'loopmate-gigs', card: 'Loopmate Expert Gigs', boards: 6 },
+  { slug: 'parsnap-golf', card: 'Parsnap Golf Scores', boards: 5 },
+  { slug: 'tenpost-ai-photos', card: 'Tenpost AI Photos', boards: 5 },
+  { slug: 'askadeck-questions', card: 'Askadeck Party Questions', boards: 5 },
+  { slug: 'gabwise-skills', card: 'Gabwise Skills', boards: 5 },
+  { slug: 'owedly-settlements', card: 'Owedly Settlements', boards: 5 },
+  { slug: 'kinloom-family', card: 'Kinloom Family', boards: 5 },
+  { slug: 'kanapon-japanese', card: 'Kanapon Japanese', boards: 5 },
+  { slug: 'umdo-voice-todo', card: 'Umdo Voice To-Do', boards: 5 },
+  { slug: 'paylark-benefits', card: 'Paylark Benefits', boards: 6 },
+  { slug: 'signsy-asl', card: 'Signsy ASL', boards: 6 },
+  { slug: 'traceberry-drawing', card: 'Traceberry AR Drawing', boards: 6 },
+  { slug: 'wishmint-wishlist', card: 'Wishmint Wishlist', boards: 5 },
+  { slug: 'lavish-creator-wishlist', card: 'Lavish Creator Wishlist', boards: 5 },
+  { slug: 'postie-cards', card: 'Postie Cards', boards: 5 },
+  { slug: 'hummi-cash-gifts', card: 'Hummi Cash Gifts', boards: 5 },
+  { slug: 'hoppi-screen-time', card: 'Hoppi Screen Time', boards: 6 },
+  { slug: 'roamo-esim', card: 'Roamo eSIM', boards: 6 },
+  { slug: 'formpal-forms', card: 'Formpal Forms', boards: 6 },
+  { slug: 'sunup-missions', card: 'Sunup Missions', boards: 6 },
+  { slug: 'sunup-alarm', card: 'Sunup Alarm', boards: 6 },
   { slug: 'somnia-sleep', card: 'Somnia Sleep', boards: 5 },
   { slug: 'kassa-money', card: 'Kassa Money', boards: 5 },
   { slug: 'pixara-ai', card: 'Pixara AI', boards: 5 },
@@ -92,10 +125,10 @@ async function openTemplateFromStartDialog(page, cardTitle, tab) {
   await page.goto(APP_URL, { waitUntil: 'domcontentloaded', timeout: 120000 });
   // First-run Tips dialog blocks the start dialog on every fresh profile.
   await dismissTipsDialog(page);
-  // Every template lives behind a Radix tab, and the dialog now opens on the
-  // Community feed tab, so ALWAYS click the template's tab (default: App
-  // Screenshots). Radix keeps INACTIVE tab panels mounted (just hidden), so the
-  // card search below must be scoped to the active panel; an unscoped
+  // Every template lives behind a Radix tab, so ALWAYS click the template's tab
+  // (default: App Screenshots, the tab the dialog opens on). Radix keeps
+  // INACTIVE tab panels mounted (just hidden), so the card search below must
+  // be scoped to the active panel; an unscoped
   // [role=dialog] search matches hidden cards in other tabs and can open the
   // wrong project (e.g. "Lavender" also appears in a screenshots-tab
   // description).

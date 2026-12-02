@@ -2,7 +2,8 @@
  * Generates real card-thumbnail previews for the App Screenshots templates —
  * a wide 3:1 phone-carousel strip per template (previewAspect '3 / 1',
  * previewFit 'contain') — the app-screenshot counterpart to the fg-* previews.
- * Replaces the placehold.co / empty previewImage with /data/projects/previews/<slug>.png.
+ * Replaces the placehold.co / empty previewImage with /data/projects/previews/<slug>.jpg,
+ * a 1400 px wide JPEG (compose-preview.js says why that size).
  *
  * Pass A: open each template, export its artboards (clean, chrome-free PNGs).
  * Pass B: compose the strip on the template's own background, write the preview,
@@ -16,7 +17,7 @@
 const fs = require('fs');
 const path = require('path');
 const puppeteer = require('puppeteer-core');
-const { launch, exportArtboards, sleep, clickTab, dismissTipsDialog, APP_URL } = require('./lib');
+const { launch, exportArtboards, sleep, clickTab, dismissTipsDialog, projectFontsLoaded, APP_URL } = require('./lib');
 const { renderOnPage, EDGE, CW, CH } = require('./compose-preview');
 
 const REPO = path.resolve(__dirname, '../../../..');
@@ -27,6 +28,15 @@ const MAX_SCREENS = 6;
 
 // The App Screenshots category, in gallery order.
 const SLUGS = [
+  'clacksum-calculator', 'propfern-props', 'snugmallow-meditation', 'lullquilt-sleep',
+  'repwell-fitness', 'peakready-training', 'dingly-reminders',
+  'ringnote-calls', 'plumfolio-invest', 'echoline-recorder', 'lulu-wingwoman', 'hushwave-sleep', 'loopmate-gigs',
+  'parsnap-golf', 'tenpost-ai-photos', 'askadeck-questions',
+  'gabwise-skills', 'owedly-settlements', 'kinloom-family', 'kanapon-japanese',
+  'umdo-voice-todo', 'paylark-benefits', 'signsy-asl', 'traceberry-drawing',
+  'wishmint-wishlist', 'lavish-creator-wishlist', 'postie-cards', 'hummi-cash-gifts',
+  'hoppi-screen-time', 'roamo-esim', 'formpal-forms',
+  'sunup-missions', 'sunup-alarm',
   'somnia-sleep', 'kassa-money', 'pixara-ai', 'amoura-dating', 'scrappi-journal',
   'plannio-student',
   'calora-macros', 'puzzlo-word', 'sproutly-parenting',
@@ -86,8 +96,8 @@ async function openTemplate(page, cardTitle, tab) {
   await page.goto(APP_URL, { waitUntil: 'domcontentloaded', timeout: 120000 });
   // First-run Tips dialog blocks the start dialog on every fresh profile.
   await dismissTipsDialog(page);
-  // The dialog opens on the Community feed tab now, so always click the
-  // template's own tab (default: App Screenshots).
+  // Always click the template's own tab (default: App Screenshots, the tab
+  // the dialog opens on), so templates in the other tabs are found too.
   const targetTab = tab || 'App Screenshots';
   await page.waitForFunction(
     `[...document.querySelectorAll('[role="tab"]')].some((b) => (b.textContent || '').includes(${JSON.stringify(targetTab)}))`,
@@ -110,20 +120,7 @@ async function openTemplate(page, cardTitle, tab) {
   // Wait for the webfonts the project actually uses. A fixed sleep is not
   // enough: if Google Fonts is slow, the export captures a serif fallback,
   // whose wider glyphs wrap the headlines and wreck the layout.
-  await page.waitForFunction(
-    () => {
-      const specs = new Set();
-      for (const el of document.querySelectorAll('[data-element-id]')) {
-        for (const n of el.querySelectorAll('*')) {
-          if (!n.textContent || !n.textContent.trim()) continue;
-          const cs = getComputedStyle(n);
-          specs.add(`${cs.fontStyle} ${cs.fontWeight} 40px ${cs.fontFamily}`);
-        }
-      }
-      return document.fonts.status === 'loaded' && [...specs].every((s) => document.fonts.check(s));
-    },
-    { timeout: 60000, polling: 500 }
-  );
+  await page.waitForFunction(projectFontsLoaded, { timeout: 60000, polling: 500 });
   await sleep(4000); // skeleton images + first paint settle
 }
 
@@ -167,12 +164,12 @@ async function openTemplate(page, cardTitle, tab) {
       console.log(`B SKIP ${slug} (no exported screens)`); continue;
     }
     const { bg, ratio } = meta(slug);
-    const out = path.join(PREVIEWS, `${slug}.png`);
+    const out = path.join(PREVIEWS, `${slug}.jpg`);
     const n = await renderOnPage(page, dir, bg, out, MAX_SCREENS, ratio);
     // rewrite previewImage (handles placehold.co and empty "")
     const file = path.join(PROJ, `${slug}.json`);
     let text = fs.readFileSync(file, 'utf8');
-    const rel = `/data/projects/previews/${slug}.png`;
+    const rel = `/data/projects/previews/${slug}.jpg`;
     text = text.replace(/("previewImage":\s*)"[^"]*"/, `$1"${rel}"`);
     fs.writeFileSync(file, text);
     console.log(`B compose ${slug} -> ${path.basename(out)} (${n} screens), previewImage set`);

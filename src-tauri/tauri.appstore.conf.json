@@ -5,7 +5,9 @@
     "copyright": "2026 Idrees Khan",
     "macOS": {
       "bundleVersion": "1",
+      "hardenedRuntime": true,
       "entitlements": "./Entitlements.plist",
+      "infoPlist": "./Info.appstore.plist",
       "files": {
         "embedded.provisionprofile": "./embedded.provisionprofile"
       }

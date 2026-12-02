@@ -1,7 +1,8 @@
 name: Release desktop app (Tauri)
 
 # Builds the downloadable installers: Windows (.msi + .exe + portable .zip),
-# macOS (universal .dmg) and Linux (.AppImage + .deb).
+# macOS (one .dmg for Macs with an Apple chip, one for Intel Macs) and Linux
+# (.AppImage + .deb).
 #
 # Manual only, on purpose. Nothing here fires on a push or a tag: you start a
 # release from the Actions tab, and the run owns the version.
@@ -12,19 +13,18 @@ name: Release desktop app (Tauri)
 #         version when you want to choose it yourself
 #   dry_run: build the installers and attach them to the run as artifacts,
 #         without bumping the version, tagging, or publishing a release
-#   microsoft_store: also pack the Windows exe as an MSIX and submit it to the
-#         Microsoft Store. On a dry run the MSIX is built and attached to the
-#         run, but not submitted. Setup: docs/DESKTOP.md, "Publishing from
-#         GitHub Actions".
-#   update_channel, update_rollout, update_notes, update_critical: how the
-#         release reaches installed copies through our update server, once
-#         in-app updates are set up (docs/UPDATES.md). Each leg signs its
-#         update payloads, and the updates job publishes them only after all
-#         three legs built, so an installed app never sees half a release.
+#
+# Once in-app updates are set up (docs/UPDATES.md), each leg also signs its
+# update payloads, and they go on the release beside the installers. Installed
+# copies see nothing of a release until the "Desktop updates" workflow
+# (desktop-updates.yml) publishes it to our update server.
 #
 # A real run bumps the version across all four files that carry it, commits
 # that to the default branch, tags it, and publishes a release with the
 # installers attached.
+#
+# The Microsoft Store has its own workflow, microsoft-store.yml, so the Store
+# can get a build without a new release here.
 #
 # NOTE: NEXT_PUBLIC_BASE_PATH must stay UNSET here. The GitHub Pages deploy
 # (deploy.yml) builds under /open-screenshot-generator; the desktop app is served from
@@ -46,27 +46,6 @@ on:
         description: 'Test run: only build the app, release nothing'
         type: boolean
         default: false
-      microsoft_store:
-        description: 'Also send the Windows version to the Microsoft Store'
-        type: boolean
-        default: false
-      update_channel:
-        description: 'Who gets this update. stable: everyone. beta: only people who turned on "Get beta versions" in the app settings'
-        type: choice
-        options: [stable, beta]
-        default: stable
-      update_rollout:
-        description: 'Percent of users who get the update now. 100 means everyone. Use a lower number to test on some users first, then raise it later with "Desktop updates" in the Actions tab'
-        type: number
-        default: 100
-      update_notes:
-        description: 'What is new in this version. Users see this when the app offers the update'
-        type: string
-        default: ''
-      update_critical:
-        description: 'Urgent fix: instead of only a small "Restart to update" button, the app pops up the update message on its own and warns that it fixes a serious problem. People can still pick Later'
-        type: boolean
-        default: false
 
 permissions:
   contents: write
@@ -78,7 +57,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Decides the version once, so the three build legs cannot disagree about it.
+  # Decides the version once, so the build legs cannot disagree about it.
   version:
     runs-on: ubuntu-latest
     outputs:
@@ -87,9 +66,12 @@ jobs:
       # commit, so the binaries carry the released version rather than the old
       # one. On a dry run nothing was committed and it is just the trigger sha.
       sha: ${{ steps.bump.outputs.sha }}
-      # Whether this release is signed for in-app updates and published to our
-      # update server. Decided once, like the version, so no leg can disagree.
+      # Whether this release is signed for in-app updates. Decided once, like
+      # the version, so no leg can disagree.
       updates: ${{ steps.updates.outputs.enabled }}
+      # The release page's text, filled in once like the version, so every leg
+      # publishes the same notes.
+      notes: ${{ steps.notes.outputs.body }}
     steps:
       - uses: actions/checkout@v4
 
@@ -119,24 +101,10 @@ jobs:
           # want.
           version=$(node scripts/set-version.mjs "$selector" --dry-run)
 
-          # Checked before anything is tagged, so a Store run that cannot
-          # succeed stops here instead of after a full release. A dry run packs
-          # the version already in the repo, a real run the new one.
-          if [ '${{ inputs.microsoft_store }}' = 'true' ]; then
-            packed="$version"
-            if [ '${{ inputs.dry_run }}' = 'true' ]; then
-              packed=$(node -p "require('./src-tauri/tauri.conf.json').version")
-            fi
-            case "$packed" in
-              0.*)
-                echo "::error::The Microsoft Store rejects a version that starts with 0, and this run would pack ${packed}. Release 1.0.0 or later to publish there."
-                exit 1 ;;
-            esac
-            if [ -z '${{ vars.MSSTORE_PRODUCT_ID }}' ]; then
-              echo "::error::The MSSTORE_PRODUCT_ID repository variable is not set. See docs/DESKTOP.md, \"Publishing from GitHub Actions\"."
-              exit 1
-            fi
-          fi
+          # The version this one replaces, for the release notes' changelog
+          # link. Read before anything is bumped.
+          previous=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          echo "previous=${previous}" >> "$GITHUB_OUTPUT"
 
           if [ '${{ inputs.dry_run }}' = 'true' ]; then
             echo "Dry run: would release v${version}. Not bumping, tagging or publishing."
@@ -174,20 +142,63 @@ jobs:
         run: |
           echo "Releasing v${{ steps.bump.outputs.version }} (dry run = ${{ inputs.dry_run }})" >> "$GITHUB_STEP_SUMMARY"
 
+      # The release page's text: .github/release-notes.md with the version,
+      # the repository and the version before it filled in, so every file name
+      # and link is exact. The changelog line goes when the version before has
+      # no tag to compare with. The notes also go on the run's summary, so a
+      # dry run shows them before a real release publishes them.
+      - name: Write the release notes
+        id: notes
+        shell: bash
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+          PREVIOUS: ${{ steps.bump.outputs.previous }}
+        run: |
+          set -euo pipefail
+          fill=(-e "s|<version>|${VERSION}|g" -e "s|<repo>|${GITHUB_REPOSITORY}|g" -e "s|<previous>|${PREVIOUS}|g")
+          if ! git ls-remote --exit-code --tags origin "refs/tags/v${PREVIOUS}" >/dev/null 2>&1; then
+            fill=(-e '/<previous>/d' "${fill[@]}")
+          fi
+          notes="$(sed "${fill[@]}" .github/release-notes.md)"
+          {
+            echo 'body<<RELEASE_NOTES_END'
+            printf '%s\n' "$notes"
+            echo 'RELEASE_NOTES_END'
+          } >> "$GITHUB_OUTPUT"
+          printf '\n%s\n' "$notes" >> "$GITHUB_STEP_SUMMARY"
+
   build:
     needs: version
     strategy:
       fail-fast: false
       matrix:
         include:
+          # One Mac app per chip rather than one universal app. A universal app
+          # holds the program twice, once per chip, and the editor and its
+          # pictures are built into the program, so a universal download is
+          # twice the size of one of these. Both legs run on the same Apple
+          # chip runner and the Intel one is cross-compiled. `label` names the
+          # download in Apple's words rather than the CPU's, the way
+          # .github/release-notes.md links to it. The Mac App Store build stays
+          # universal (.claude/skills/mac-app-store-build).
           - platform: macos-latest
-            args: '--target universal-apple-darwin'
+            name: macos-apple-silicon
+            target: aarch64-apple-darwin
+            label: apple-silicon
+            args: '--target aarch64-apple-darwin'
+          - platform: macos-latest
+            name: macos-intel
+            target: x86_64-apple-darwin
+            label: intel
+            args: '--target x86_64-apple-darwin'
           - platform: windows-latest
+            name: windows
             args: ''
           # Pinned to 22.04 rather than ubuntu-latest: the AppImage links
           # against the builder's glibc, so building on the oldest supported
           # runner keeps it usable on older distros.
           - platform: ubuntu-22.04
+            name: linux
             args: ''
 
     runs-on: ${{ matrix.platform }}
@@ -216,13 +227,19 @@ jobs:
             libssl-dev \
             build-essential
 
+      # `--target` needs that target's standard library, and the Intel one is
+      # not the runner's own.
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+          targets: ${{ matrix.target || '' }}
 
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          # The two Mac legs run on the same kind of runner, so without this
+          # they would share one cache entry that holds only one leg's build.
+          # Empty for Windows and Linux, which keeps their caches.
+          key: ${{ matrix.target || '' }}
 
       - run: npm ci
 
@@ -309,8 +326,8 @@ jobs:
           # Keep the non-empty value in the `&&` slot.
           tagName: ${{ !inputs.dry_run && format('v{0}', needs.version.outputs.version) || '' }}
           releaseName: ${{ !inputs.dry_run && format('Open Screenshot Generator v{0}', needs.version.outputs.version) || '' }}
-          # Published, not a draft: all three legs append to the same release,
-          # so it stays live while the slower platforms are still uploading.
+          # Published, not a draft: every leg appends to the same release, so
+          # it stays live while the slower platforms are still uploading.
           releaseDraft: false
           prerelease: false
           # The version job already pushed the tag, so this never decides where
@@ -321,33 +338,22 @@ jobs:
           # on the default branch mid-release; the branch never differs from
           # itself.
           releaseCommitish: ${{ github.event.repository.default_branch }}
-          # The bundles are unsigned, so both OSes will warn on first launch.
-          # Saying so here is cheaper than fielding the bug reports.
-          releaseBody: |
-            ## Download
-
-            | Platform | File |
-            | --- | --- |
-            | Windows 10/11 | `.exe` (installer), `.msi`, or `_portable.zip` (no install) |
-            | macOS 10.15+ (Intel + Apple silicon) | `.dmg` |
-            | Linux | `.AppImage` (portable) or `.deb` |
-
-            The portable Windows build is a single exe: unzip anywhere and run it. It needs the Microsoft Edge WebView2 Runtime, which is preinstalled on Windows 11 and on most Windows 10 systems. The installers set WebView2 up automatically; the portable build does not.
-
-            These builds are not code-signed yet, so the first launch needs one extra click:
-
-            - **Windows:** SmartScreen says "Windows protected your PC" -> More info -> Run anyway.
-            - **macOS:** Gatekeeper says the app cannot be verified -> right-click the app -> Open -> Open.
-            - **Linux:** `chmod +x` the AppImage before running it.
-
-            The Linux AppImage runs against your system WebKitGTK when you have one installed, which is what keeps it working on rolling releases such as Arch and Fedora. Without one it falls back to the copy inside the AppImage. Set `OSG_APPIMAGE_STACK=bundled` to force that copy, or `=host` to require the system one.
-
-            Projects are stored locally in the app. Nothing is uploaded anywhere.
+          # .github/release-notes.md as the version job filled it in: which
+          # file fits which computer and, since the bundles are unsigned, how
+          # to get past the first launch warnings. Saying so there is cheaper
+          # than fielding the bug reports.
+          releaseBody: ${{ needs.version.outputs.notes }}
           # The updater overlay comes last, so it wins where it overlaps.
           args: ${{ matrix.args }} ${{ needs.version.outputs.updates == 'true' && '--config src-tauri/tauri.updater.conf.json' || '' }}
           # Installed copies update from our server, never from GitHub, so no
           # latest.json goes on the release.
           includeUpdaterJson: false
+          # The Mac legs publish under the names the release notes link to,
+          # Open.Screenshot.Generator_<version>_macos_apple-silicon.dmg and
+          # _macos_intel.dmg, with each .app.tar.gz and .sig named to match.
+          # tauri-action fills in [ext]. Empty for Windows and Linux, which
+          # keep the bundler's names.
+          assetNamePattern: ${{ matrix.label && format('Open.Screenshot.Generator_{0}_macos_{1}[ext]', needs.version.outputs.version, matrix.label) || '' }}
 
       # The bare release exe already is the portable build: Tauri embeds the
       # whole frontend in the binary and this app bundles no resources or
@@ -406,25 +412,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload 'v${{ needs.version.outputs.version }}' 'Open.Screenshot.Generator_${{ needs.version.outputs.version }}_x64_portable.zip' --clobber
 
-      # The Store gets the same exe as the installers, packed as an MSIX. It is
-      # unsigned on purpose: Microsoft signs it after certification. It goes to
-      # the run, not the release, because an unsigned MSIX will not install
-      # anywhere but the Store or a machine in Developer Mode.
-      #
-      # The file is named after the version it packs, which on a dry run is the
-      # one already in the repo rather than needs.version.outputs.version.
-      - name: Pack the MSIX for the Microsoft Store
-        if: matrix.platform == 'windows-latest' && inputs.microsoft_store
-        run: node scripts/msix-pack.mjs
-
-      - name: Upload the MSIX as a run artifact
-        if: matrix.platform == 'windows-latest' && inputs.microsoft_store
-        uses: actions/upload-artifact@v4
-        with:
-          name: microsoft-store-msix
-          if-no-files-found: error
-          path: src-tauri/target/release/bundle/msix/*.msix
-
       # The AppImage carries the WebKitGTK it was built against, and that build
       # is pinned to ubuntu-22.04 so the binary keeps the oldest glibc we
       # support. On distros whose Mesa has moved on that WebKit cannot create an
@@ -454,13 +441,19 @@ jobs:
       # The build signed the AppImage before the hook went in, so that
       # signature no longer matches and every AppImage update would be
       # refused. Sign the patched file again. The password is passed even when
-      # empty: without it the signer stops to ask for one.
+      # empty: without it the signer stops to ask for one. `tauri build` binds
+      # its signatures to the app version and a hand signature needs
+      # --app-version for that, or an updater with requireSignedVersion would
+      # refuse this one. The version is tauri.conf.json's, the one built: on a
+      # dry run the version output is the next version.
       - name: Sign the patched AppImage for in-app updates
         if: matrix.platform == 'ubuntu-22.04' && needs.version.outputs.updates == 'true'
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npx tauri signer sign --password "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" "$APPIMAGE_PATH"
+        run: |
+          built="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          npx tauri signer sign --password "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" --app-version "$built" "$APPIMAGE_PATH"
 
       # tauri-action uploaded the unpatched AppImage from this same job a step
       # ago, so this replaces it rather than adding to it, and its signature
@@ -474,21 +467,6 @@ jobs:
           if [ -f "$APPIMAGE_PATH.sig" ]; then assets+=("$APPIMAGE_PATH.sig"); fi
           gh release upload 'v${{ needs.version.outputs.version }}' "${assets[@]}" --clobber
 
-      # Every signed update payload this leg built, under the names the update
-      # server publishes them as, and a fragment saying which platforms each
-      # serves. The updates job merges the three legs' fragments.
-      - name: Collect the in-app update files
-        if: needs.version.outputs.updates == 'true'
-        run: node scripts/updates/collect.mjs --out updater-files
-
-      - name: Upload the in-app update files
-        if: needs.version.outputs.updates == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: updates-${{ matrix.platform }}
-          if-no-files-found: error
-          path: updater-files/
-
       # tauri-action only uploads to a GitHub release, so a dry run would
       # otherwise leave nothing to inspect. The .app is skipped on purpose:
       # zip flattening breaks its symlinks, and the dmg already contains it.
@@ -496,7 +474,7 @@ jobs:
         if: ${{ inputs.dry_run }}
         uses: actions/upload-artifact@v4
         with:
-          name: bundles-${{ matrix.platform }}
+          name: bundles-${{ matrix.name }}
           if-no-files-found: error
           path: |
             src-tauri/target/**/release/bundle/msi/*.msi
@@ -505,119 +483,6 @@ jobs:
             src-tauri/target/**/release/bundle/appimage/*.AppImage
             src-tauri/target/**/release/bundle/deb/*.deb
             Open.Screenshot.Generator_*_portable.zip
-
-  # Publishes the release to our update server once every leg has built, so
-  # installed copies on all three platforms see it at the same moment. Files
-  # go up first, then the manifest, and only then does the channel move to
-  # it. The admin token lives in the updates environment, so no other job can
-  # read it. A dry run stops at the build legs, whose collected files are on
-  # the run to inspect.
-  updates:
-    needs: [version, build]
-    if: ${{ needs.version.outputs.updates == 'true' && !inputs.dry_run }}
-    runs-on: ubuntu-latest
-    environment: updates
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.version.outputs.sha }}
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: updates-*
-          path: updater-files
-          merge-multiple: true
-
-      # Through the environment, so nothing typed into the form reaches the
-      # shell as code.
-      - name: Write the release notes
-        env:
-          NOTES: ${{ inputs.update_notes }}
-        run: printf '%s' "$NOTES" > release-notes.txt
-
-      - name: Build the release manifest
-        run: >-
-          node scripts/updates/release.mjs manifest
-          --in updater-files --out updater-files/manifest.json
-          --notes-file release-notes.txt
-          --download-page 'https://github.com/${{ github.repository }}/releases/tag/v${{ needs.version.outputs.version }}'
-          ${{ inputs.update_critical && '--critical' || '' }}
-
-      - name: Publish to the update server
-        env:
-          UPDATES_URL: ${{ vars.UPDATES_URL }}
-          UPDATES_ADMIN_TOKEN: ${{ secrets.UPDATES_ADMIN_TOKEN }}
-        run: >-
-          node scripts/updates/release.mjs publish
-          --dir updater-files --manifest updater-files/manifest.json
-          --channel '${{ inputs.update_channel }}'
-          --rollout '${{ inputs.update_rollout }}'
-
-  # Submits the MSIX from the Windows leg to the Microsoft Store. msstore
-  # replaces the package in a copy of the last published submission, keeps its
-  # listing, and commits it to certification. It waits only for the commit to
-  # be accepted, a few minutes, not for certification, which can take days.
-  #
-  # The credentials live in the microsoft-store environment, so no other job
-  # can read them. Like npm, it needs every build leg to succeed; after fixing
-  # a failed leg, "Re-run failed jobs" runs this one too.
-  microsoft-store:
-    needs: [version, build]
-    if: ${{ inputs.microsoft_store && !inputs.dry_run }}
-    runs-on: windows-latest
-    environment: microsoft-store
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: microsoft-store-msix
-          path: msix
-
-      - name: Check the Store credentials
-        shell: bash
-        env:
-          TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
-          SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
-          CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
-          CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
-        run: |
-          missing=''
-          [ -n "$TENANT_ID" ] || missing="$missing MSSTORE_TENANT_ID"
-          [ -n "$SELLER_ID" ] || missing="$missing MSSTORE_SELLER_ID"
-          [ -n "$CLIENT_ID" ] || missing="$missing MSSTORE_CLIENT_ID"
-          [ -n "$CLIENT_SECRET" ] || missing="$missing MSSTORE_CLIENT_SECRET"
-          if [ -n "$missing" ]; then
-            echo "::error::Missing secrets in the microsoft-store environment:${missing}. See docs/DESKTOP.md, \"Publishing from GitHub Actions\"."
-            exit 1
-          fi
-
-      # Installs the Microsoft Store Developer CLI (msstore).
-      - uses: microsoft/microsoft-store-apppublisher@v1.4
-
-      - name: Sign in to Partner Center
-        env:
-          TENANT_ID: ${{ secrets.MSSTORE_TENANT_ID }}
-          SELLER_ID: ${{ secrets.MSSTORE_SELLER_ID }}
-          CLIENT_ID: ${{ secrets.MSSTORE_CLIENT_ID }}
-          CLIENT_SECRET: ${{ secrets.MSSTORE_CLIENT_SECRET }}
-        run: msstore reconfigure --tenantId $env:TENANT_ID --sellerId $env:SELLER_ID --clientId $env:CLIENT_ID --clientSecret $env:CLIENT_SECRET
-
-      # The .msix path goes in as the positional argument, which the CLI's MSIX
-      # publisher takes as is. The docs' --inputFile flag does not exist; the
-      # real one is --inputDirectory, for a folder to search.
-      - name: Submit to the Microsoft Store
-        env:
-          PRODUCT_ID: ${{ vars.MSSTORE_PRODUCT_ID }}
-        run: |
-          $msix = Get-ChildItem msix -Filter *.msix | Select-Object -First 1
-          msstore publish $msix.FullName --appId $env:PRODUCT_ID
-
-      - name: Summary
-        run: |
-          "Submitted v${{ needs.version.outputs.version }} to the Microsoft Store. Follow certification at https://partner.microsoft.com/dashboard/products/${{ vars.MSSTORE_PRODUCT_ID }}/overview" >> $env:GITHUB_STEP_SUMMARY
 
   # Puts the same version of the CLI on npm. GitHub never starts a workflow
   # from an event made with the GITHUB_TOKEN, so the release published above

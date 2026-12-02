@@ -1,6 +1,8 @@
 "use client";
 import React, { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef, useDeferredValue } from 'react';
 import { captureNodeToPng } from '@/lib/exportRaster';
+import { MissingPicturesError, collectTemplatePictures, pendingTemplatePictures, prefetchTemplatePictures, waitForArtboardPictures, watchForReconnect } from '@/lib/templatePictures';
+import { takeFontsLeftOut } from '@/lib/fontEmbed';
 import { updateStudioLive } from '@/lib/device3dStudioLive';
 import { preloadGoogleFonts } from '@/services/fontService';
 import { loadCustomFontFamilies, loadCustomFonts, useCustomFonts } from '@/services/customFonts';
@@ -24,7 +26,7 @@ import {
 } from "@/components/ui/sidebar";
 import { ElementPalette } from './ElementPalette';
 import { Toolbar } from './Toolbar';
-import { CanvasArea, applyCanvasStructuralChange, type CanvasStructuralChange } from './CanvasArea';
+import { CanvasArea, applyCanvasStructuralChange, type CanvasDropTarget, type CanvasStructuralChange } from './CanvasArea';
 import { PreviewTimelineBar } from './PreviewTimelineBar';
 import { CanvasContextMenu } from './CanvasContextMenu';
 import { PreviewDialog, type PreviewLocaleOption, type PreviewMode } from './PreviewDialog';
@@ -35,7 +37,7 @@ import { TranslationTableDialog } from './TranslationTableDialog';
 import { translateText, detectLanguage, isTranslationEnabled, AUTO_DETECT } from '@/services/translation';
 import { Logo } from './Logo';
 import { GithubMark, REPO_URL } from './GithubLink';
-import type { ArtboardState, ElementLocaleOverride, ElementSelectModifiers, ElementType, Point, ProjectLocalization, ShapeType, DeviceType, ArtboardElement, TextElementProps, ShapeElementProps, DeviceFrameElementProps, ImageElementProps, VideoElementProps, VideoDeviceElementProps, GestureElementProps, GestureType, Project, Size } from '@/types/artboard';
+import type { ArtboardState, CaptureScreen, ElementLocaleOverride, ElementSelectModifiers, ElementType, Point, ProjectLocalization, ShapeType, DeviceType, ArtboardElement, TextElementProps, ShapeElementProps, DeviceFrameElementProps, ImageElementProps, VideoElementProps, VideoDeviceElementProps, GestureElementProps, GestureType, Project, Size } from '@/types/artboard';
 // The locale overlay. `artboards` always means the whole base document; one
 // language is a projection of it, derived per render and never stored.
 import { getLocaleDef, localeLabel, localeName } from '@/lib/i18n/locales';
@@ -60,14 +62,44 @@ import {
   attachProperty,
   clearLocaleFontSizeCache,
   detachProperty,
+  keepLanguageMediaDetails,
   projectArtboards,
   resolveElementForLocale,
   unprojectArtboards,
+  withoutLanguageField,
   type DetachableKey,
 } from '@/lib/i18n/project';
-import { availableEngines, translateIntoLocale } from '@/lib/i18n/translate';
-import { applyCsvImport, buildTranslationRows, planCsvImport, toCsv } from '@/lib/i18n/translationCsv';
+import {
+  inPlaceTexts,
+  translateIntoLocale,
+  translateIntoLocales,
+  translateTextsWith,
+  writeInPlace,
+  type TranslateIntoLocaleResult,
+  type TranslateLocalesProgress,
+  type TranslateLocalesResult,
+  type TranslateTextsResult,
+} from '@/lib/i18n/translate';
+import {
+  availableEngines,
+  detectTranslateEngines,
+  engineLabel,
+  isOwnEngine,
+  onTranslateEnginesChange,
+  resolveEngines,
+  type TranslateEngine,
+} from '@/lib/i18n/engines';
+import {
+  applyCsvImport,
+  buildTranslationRows,
+  landLocaleTextWrites,
+  planCsvImport,
+  toCsv,
+  type LandedLocaleTexts,
+  type LocaleTextWrite,
+} from '@/lib/i18n/translationCsv';
 import { applyLocalizedText } from '@/lib/mcp/localizedText';
+import { positionWith, sizeWith } from '@/lib/mcp/geometry';
 // The language tools' pure half. Everything they do is a function of the base
 // document, so the layout only resolves ids, commits, and (for the ones that
 // call an engine or the canvas) drives the progress UI.
@@ -158,8 +190,14 @@ import {
   creativeSpecForPreset,
   creativeSummary,
   isCreativeBoard,
+  isScreenshotBoard,
   screenshotBoards,
 } from '@/lib/creative/specs';
+import { iconBoards, iconSettings, isIconBoard, projectIconBoard, withLayersInOrder } from '@/lib/appIcon/specs';
+import { saveIconFolder, saveIconZip, scanIconProject, writeIconProject } from '@/lib/appIcon/projectWrite';
+import { AppIconStudioDialog, type IconCaptureUrls } from './appIcon/AppIconStudioDialog';
+import { AppIconLiveCard } from './appIcon/AppIconLiveCard';
+import { AppIconActionsContext } from './appIcon/AppIconBoardBadge';
 import {
   boardFacesMissing,
   boardFacesPending,
@@ -193,9 +231,37 @@ import {
 import { McpServerStatus } from './McpServerStatus';
 import { agentUsableTemplates } from '@/lib/ai/templateCatalog';
 import { loadProjectTemplates } from '@/services/projectService';
-import { TEMPLATE_CATEGORIES } from '@/lib/templateCategories';
-import { convertArtboardsToFormat, detectArtboardsFormat, swapDeviceInElements, scaleElementsToCanvas, DEVICE_FORMAT_PRESETS, type DeviceFormat, type DeviceFormatPreset } from '@/lib/deviceRegistry';
+import { TEMPLATE_CATEGORIES, type TemplateCategory } from '@/lib/templateCategories';
+import { detectArtboardsFormat, swapDeviceInElements, scaleElementsToCanvas, frameTakesScreenshot, DEVICE_FORMAT_PRESETS, type DeviceFormat, type DeviceFormatPreset } from '@/lib/deviceRegistry';
+import { boardsOnDevice, mirrorSetFormats, ownFormatOf, projectForDevice, projectSetFormats, type PlanCache } from '@/lib/deviceSets/sets';
+import { facesReady, measureText } from '@/lib/deviceSets/measure';
+import { deviceSetTarget } from '@/lib/deviceSets/targets';
+import { EveryDeviceDialog } from './devices/EveryDeviceDialog';
 import { PublishDialog } from './publish/PublishDialog';
+import { GrowthWorkspace, type GrowthRequest } from './growth/GrowthWorkspace';
+import { CaptureWorkspace, type CaptureRequest, type ClipOutcome } from './capture/CaptureWorkspace';
+import { WebsiteWorkspace, type CaptureRequest as WebsiteCaptureRequest, type CapturedBoard } from './website/WebsiteWorkspace';
+import { StoreComplianceWorkspace } from './storeCompliance/StoreComplianceWorkspace';
+import { LazySeoWorkspace } from './seo/LazySeoWorkspace';
+import { CutoutWorkspace, type CutoutRequest } from './cutout/CutoutWorkspace';
+import { placementProps } from './cutout/CustomPaletteTab';
+import { markLibraryImagePlaced, refOf, type LibraryImageRow } from '@/lib/cutout/library';
+import { deleteMyImageForMcp, listMyImagesForMcp, removeBackgroundForMcp, saveToMyImagesForMcp } from '@/lib/cutout/mcp';
+import { detectCutout, getCutoutStatus } from '@/lib/cutout/engine';
+import { megabytes } from '@/lib/cutout/models';
+import { CUSTOM_PREFIX, customLibraryId } from '@/lib/libraryIds';
+import { flushWebsiteSaves } from '@/lib/website/store';
+import { captureTargets } from '@/lib/capture/frames';
+import { placeClip, placeShots, type ClipPlacement, type ShotPlacement } from '@/lib/capture/place';
+import { deviceForQuickCapture, shootDevice } from '@/lib/capture/shoot';
+import { ActivityBar, BAR_INSET, type ActivityId } from './ActivityBar';
+import { getGrowthSettings, setGrowthSettings } from '@/lib/growth/settings';
+import { useGrowthMonitor } from '@/lib/growth/useGrowthMonitor';
+import { storeOf } from '@/lib/growth/stores';
+import { useRivalWatch } from '@/lib/growth/useRivalWatch';
+import { useKeywordWatch } from '@/lib/growth/useKeywordWatch';
+import type { GrowthTab, GrowthTabOptions } from './growth/GrowthShared';
+import { localeForAppleLocale, localeForPlayLanguage } from '@/lib/publish/storeTargets';
 import { ProjectNameField } from './ProjectNameField';
 import {
   decodeDataUrl,
@@ -212,9 +278,9 @@ import { QuickStartScreen } from './start/quickstart/QuickStartScreen';
 import { GraphicsPromoCard } from './start/graphics/GraphicsPromoCard';
 import { GraphicsStartScreen } from './start/graphics/GraphicsStartScreen';
 import { DialogDropLayer } from './start/quickstart/DialogDropLayer';
-import { saveImageAsset, saveImageBlobAsset } from '@/lib/mcp/assetStore';
+import { pictureSize, saveImageAsset, saveImageBlobAsset } from '@/lib/mcp/assetStore';
 import type { UploadedScreenshot } from '@/lib/ai/imageUtils';
-import { claudeAgent, readAgentPanelEnabled, useClaudeAgent } from '@/lib/claudeCode/store';
+import { claudeAgent, useClaudeAgent } from '@/lib/claudeCode/store';
 import { buildAttachmentNote, buildFirstRunBrief, defaultStartText } from '@/lib/claudeCode/prompt';
 import { assetToImage, screenshotToImage } from '@/lib/claudeCode/images';
 import { importProjectImage } from '@/lib/claudeCode/projectImages';
@@ -390,7 +456,8 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Trash2Icon } from 'lucide-react';
 import { readElementClipboard, useElementClipboard, writeElementClipboard } from '@/lib/elementClipboard';
-import { readPreference, writePreference } from '@/lib/editorPreferences';
+import { readPreference, useEditorPreference, writePreference } from '@/lib/editorPreferences';
+import { matchingCatalogOf, setMatchingApp } from '@/lib/intake/semanticMatching';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Label } from '@/components/ui/label';
 import { useRouter, useSearchParams } from 'next/navigation';
@@ -487,6 +554,16 @@ const UNSAVED_RESULT_REASONS: Record<CommitRefusal, string> = {
 
 /** Why a rename or a named version asked for while a project opens was turned down. */
 const PROJECT_STILL_OPENING = 'A project is still opening. Try again once it is open.';
+
+/** How the strings of a translation run or of the translations table went in (commitTranslationWrites). */
+interface TranslationLanding extends LandedLocaleTexts {
+  /**
+   * saved: committed as one step. unchanged: nothing left to write. gone:
+   * another document is on the canvas, so nothing was written. refused: the
+   * commit was turned down, and commitRefusalRef says why.
+   */
+  outcome: 'saved' | 'unchanged' | 'gone' | 'refused';
+}
 
 /** The desktop menu's tab commands, emitted to one window (settings.rs). */
 const TAB_COMMAND_EVENT = 'abs-tab-command';
@@ -621,18 +698,29 @@ async function fetchRecentProjectMetas(): Promise<Project[]> {
   }));
 }
 
+/**
+ * Store sizes no phone shares, so a project of that size is that device's.
+ * The phone sizes are left to the frames, as a blank 1206×2622 canvas has no
+ * device yet and a 1080×1920 one may be a phone or a 7-inch tablet.
+ */
+const SIZE_DECIDES_FORMAT: ReadonlySet<DeviceFormat> = new Set<DeviceFormat>(['ipad-pro-13', 'ipad-11', 'tablet-10', 'mac']);
+
 // Update the function with reduced margin.
 // Also the one place a board's slice of a spanned background picture is
 // derived, because that slice is read off the board order exactly like the
 // position is, and this runs on every commit (see normalizeBackgroundImage).
 function calculateArtboardPositions(artboards: ArtboardState[]): ArtboardState[] {
   let currentX = ARTBOARD_MARGIN;
-  return normalizeBackgroundImage(artboards).map((ab) => {
+  // Also where an artboard added later joins the devices the project exports.
+  return normalizeBackgroundImage(mirrorSetFormats(artboards)).map((ab) => {
     const newPosition = { x: currentX, y: ARTBOARD_MARGIN };
     // Calculate next position with reduced margin
     currentX += (ab.size.width * DISPLAY_SCALE_FACTOR) + ARTBOARD_MARGIN;
-    
-    return { ...ab, position: newPosition };
+    // The app icon draws its back layer under its front, as its exports do,
+    // whatever order a change left them in (src/lib/appIcon/specs.ts).
+    const elements = isIconBoard(ab) ? withLayersInOrder(ab.elements) : ab.elements;
+
+    return elements === ab.elements ? { ...ab, position: newPosition } : { ...ab, position: newPosition, elements };
   });
 }
 
@@ -641,6 +729,8 @@ function calculateArtboardPositions(artboards: ArtboardState[]): ArtboardState[]
 // directly (no imperative ref) so a single tool call can create and precisely
 // place/style an element in one shot. Caller `props` (position, size, colours,
 // content, ...) win over the defaults; discriminant fields are asserted last.
+// An x, y, width or height the caller left out keeps its default: the default
+// size, and a place centred on the board.
 function buildMcpElement(
   type: ElementType,
   subType: string | undefined,
@@ -653,20 +743,21 @@ function buildMcpElement(
     x: Math.max(0, board.size.width / 2 - w / 2),
     y: Math.max(0, board.size.height / 2 - h / 2),
   });
-  const sizeOr = (w: number, h: number): Size => (props.size?.width && props.size?.height ? props.size : { width: w, height: h });
+  const sizeOr = (w: number, h: number): Size => sizeWith({ width: w, height: h }, props.size);
+  const placeFor = (size: Size): Point => positionWith(centered(size.width, size.height), props.position);
 
   if (type === 'text') {
     const size = sizeOr(400, 100);
     return {
       ...base, content: 'New Text', fontSize: 48, color: '#333333', fontFamily: 'Arial',
-      ...props, size, position: props.position ?? centered(size.width, size.height), type: 'text',
+      ...props, size, position: placeFor(size), type: 'text',
     } as TextElementProps;
   }
   if (type === 'image') {
     const size = sizeOr(400, 300);
     return {
       ...base, objectFit: 'cover', opacity: 1, borderRadius: 0,
-      ...props, size, position: props.position ?? centered(size.width, size.height), type: 'image',
+      ...props, size, position: placeFor(size), type: 'image',
     } as ImageElementProps;
   }
   if (type === 'shape') {
@@ -678,7 +769,7 @@ function buildMcpElement(
     if (subType === 'circle' || subType === 'diamond') shapeDefaults.innerRadius = 0;
     return {
       ...base, ...shapeDefaults,
-      ...props, size, position: props.position ?? centered(size.width, size.height),
+      ...props, size, position: placeFor(size),
       type: 'shape', shapeType: subType as ShapeType,
     } as ShapeElementProps;
   }
@@ -690,7 +781,7 @@ function buildMcpElement(
       : { left: 0, top: 0, width: 100, height: 100 };
     return {
       ...base, screenshotRect,
-      ...props, size, position: props.position ?? centered(size.width, size.height),
+      ...props, size, position: placeFor(size),
       type: 'device', deviceType: subType as DeviceType,
     } as DeviceFrameElementProps;
   }
@@ -702,7 +793,7 @@ function buildMcpElement(
     const size = sizeOr(600, 1200);
     return {
       ...base, objectFit: 'cover',
-      ...props, size, position: props.position ?? centered(size.width, size.height),
+      ...props, size, position: placeFor(size),
       type: 'video-device', deviceType: (subType as DeviceType) || 'iphone-15-pro',
     } as VideoDeviceElementProps;
   }
@@ -710,7 +801,7 @@ function buildMcpElement(
     const size = sizeOr(600, 1200);
     return {
       ...base, objectFit: 'cover', borderRadius: 0,
-      ...props, size, position: props.position ?? centered(size.width, size.height),
+      ...props, size, position: placeFor(size),
       type: 'video',
     } as VideoElementProps;
   }
@@ -726,7 +817,7 @@ function buildMcpElement(
     );
     return {
       ...base, color: '#4F46E5', triggerTime: 0.5, gestureDuration: 1.2,
-      ...props, size, position: props.position ?? centered(size.width, size.height),
+      ...props, size, position: placeFor(size),
       type: 'gesture', gestureType,
     } as GestureElementProps;
   }
@@ -746,8 +837,9 @@ function getInitialProjectIdFromUrl(): string | null {
   return new URLSearchParams(window.location.search).get('projectId');
 }
 
-// The start dialog's first tab. It holds community posts rather than
-// templates, so it is not a TEMPLATE_CATEGORIES entry and carries its own id.
+// The start dialog's Community tab, second after App Screenshots. It holds
+// community posts rather than templates, so it is not a TEMPLATE_CATEGORIES
+// entry and carries its own id.
 const COMMUNITY_TAB_ID = 'community';
 
 /**
@@ -756,7 +848,7 @@ const COMMUNITY_TAB_ID = 'community';
  * A build-time constant, so a fork of this repo with no VPS gets an editor with
  * no Discover in it rather than one whose compass button opens a dialog that
  * can only say "unavailable". Every entry point below reads this: the rail
- * button, the start dialog's first tab, the toolbar's Share, and the action on
+ * button, the start dialog's Community tab, the toolbar's Share, and the action on
  * the export toast.
  */
 const HAS_DISCOVER = isDiscoverConfigured();
@@ -802,6 +894,33 @@ function hasAgentPanelSelection(): boolean {
   const anchor = selection.anchorNode;
   const element = anchor instanceof Element ? anchor : anchor?.parentElement;
   return !!element?.closest('[data-agent-panel]');
+}
+
+/**
+ * Whether a dialog is up in front of the canvas: an open Radix dialog or alert
+ * dialog, or anything marked aria-modal. The canvas shortcuts stand down while
+ * one is, wherever focus is: on one of its buttons, or on the page after a
+ * press on the backdrop of a dialog that does not close that way (Translating,
+ * Exporting). A popover is role="dialog" too, but it opens beside the canvas,
+ * inside a popper wrapper, so it is not one of these.
+ */
+function isDialogInFront(): boolean {
+  if (typeof document === 'undefined') return false;
+  return Array.from(
+    document.querySelectorAll('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], [aria-modal="true"]')
+  ).some((dialog) => !dialog.closest('[data-radix-popper-content-wrapper]'));
+}
+
+/**
+ * Whether a key was pressed in an open popover, menu or list. A key pressed in
+ * one is its own: Cmd+C copies the words selected there, and Delete on one of
+ * its buttons is not about a layer.
+ */
+function isInOverlay(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  const overlay = target.closest('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]');
+  // One that is closing keeps focus until its fade ends, and no longer counts.
+  return !!overlay && overlay.getAttribute('data-state') !== 'closed';
 }
 
 /**
@@ -1020,18 +1139,33 @@ export function OpenScreenshotGeneratorLayout() {
   const [isTranslationTableOpen, setIsTranslationTableOpen] = useState(false);
   const [translationTableLocale, setTranslationTableLocale] = useState<string | null>(null);
   const [translationTableFilter, setTranslationTableFilter] = useState<'all' | 'untranslated'>('all');
-  // Live readout for machine translation, which is one network round trip per
-  // distinct string and can run for a minute across several languages.
+  // Live readout for a translation run, which can take a minute across several
+  // languages.
   const [translateProgress, setTranslateProgress] = useState<TranslateProgress | null>(null);
   const [isCancellingTranslate, setIsCancellingTranslate] = useState(false);
   const translateAbortRef = useRef<AbortController | null>(null);
-  // A machine translation path exists at all. Set in an effect, never during
-  // render: it reads localStorage and isTauri(), both of which are absent on
-  // the server and on the first client render.
+  // Something can translate at all, and the engine a run would start with
+  // (src/lib/i18n/engines.ts). Set in an effect, never during render: they
+  // read localStorage and isTauri(), both of which are absent on the server
+  // and on the first client render.
   const [translationAvailable, setTranslationAvailable] = useState(false);
-  useEffect(() => {
-    setTranslationAvailable(availableEngines().length > 0);
+  const [translationEngine, setTranslationEngine] = useState<{ engine: TranslateEngine; label: string } | null>(null);
+  const refreshTranslationEngines = useCallback(() => {
+    const engines = availableEngines();
+    setTranslationAvailable(engines.length > 0);
+    setTranslationEngine(engines[0] ? { engine: engines[0], label: engineLabel(engines[0]) } : null);
   }, []);
+  useEffect(() => {
+    refreshTranslationEngines();
+    const stop = onTranslateEnginesChange(refreshTranslationEngines);
+    // Claude Code and Codex count once a detect has found them. A detect
+    // starts each CLI, so it waits until the editor has finished opening.
+    const timer = window.setTimeout(detectTranslateEngines, 4000);
+    return () => {
+      stop();
+      window.clearTimeout(timer);
+    };
+  }, [refreshTranslationEngines]);
   // Set for exactly as long as an export or a store upload has a converted or
   // re-projected list on the canvas. It closes the mutation door, so an MCP
   // call or a stray drag landing mid-swap cannot write a temporary render into
@@ -1072,8 +1206,9 @@ export function OpenScreenshotGeneratorLayout() {
   const [localeEditScope, setLocaleEditScope] = useState<'local' | 'shared'>('local');
   const localeEditScopeRef = useRef<'local' | 'shared'>('local');
   useEffect(() => { localeEditScopeRef.current = localeEditScope; }, [localeEditScope]);
-  // The base document, readable without waiting for a re-render. Frozen during
-  // an export so the temporary canvas list can never be mistaken for the
+  // The base document, readable without waiting for a re-render: every commit
+  // sets it as it is made (handleArtboardsUpdate), not only the render. Frozen
+  // during an export so the temporary canvas list can never be mistaken for the
   // project. commitView, the MCP tools and Duplicate project all read this.
   const artboardsRef = useRef<ArtboardState[]>(artboards);
   if (!isExportingRef.current) artboardsRef.current = artboards;
@@ -1191,7 +1326,7 @@ export function OpenScreenshotGeneratorLayout() {
   // tips wizard now that it is a section in here rather than its own button.
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   // Discover, the community feed. Reachable from the palette rail, from the
-  // start dialog's first tab, from the toolbar, and by a ?post= link, which is
+  // start dialog's Community tab, from the toolbar, and by a ?post= link, which is
   // what Copy link on a post hands out.
   const [isDiscoverOpen, setIsDiscoverOpen] = useState(() => getInitialPostIdFromUrl() !== null);
   const [discoverPostId, setDiscoverPostId] = useState<string | null>(() =>
@@ -1200,11 +1335,10 @@ export function OpenScreenshotGeneratorLayout() {
   // Which screen the feed opens on. 'share' is how the toolbar button and the
   // "share these" action on the export toast skip straight to the share form.
   const [discoverIntent, setDiscoverIntent] = useState<'feed' | 'share'>('feed');
-  // The start dialog opens on the community tab: a finished listing somebody
-  // shipped is a better answer to "what should mine look like" than a grid of
-  // empty templates, and the templates are one tab away.
+  // The start dialog opens on its first tab, App Screenshots. Community is the
+  // next tab along.
   const [templateTab, setTemplateTab] = useState<string>(
-    HAS_DISCOVER ? COMMUNITY_TAB_ID : (TEMPLATE_CATEGORIES[0]?.id ?? COMMUNITY_TAB_ID)
+    TEMPLATE_CATEGORIES[0]?.id ?? COMMUNITY_TAB_ID
   );
   const [availableProjects, setAvailableProjects] = useState<Project[]>([]);
   const [isLoadingProjects, setIsLoadingProjects] = useState(true);
@@ -1566,14 +1700,212 @@ export function OpenScreenshotGeneratorLayout() {
     setIsPreviewOpen(true);
   }, []);
   const [isExportDialogOpen, setIsExportDialogOpen] = useState(false);
+  // The Every device view: the design laid out for every store size.
+  const [isEveryDeviceOpen, setIsEveryDeviceOpen] = useState(false);
   // Direct-to-store upload (App Store Connect / Google Play). Desktop only,
   // see src/lib/publish; the dialog explains itself on the web build.
   const [isPublishDialogOpen, setIsPublishDialogOpen] = useState(false);
+  // The view on screen, switched by the activity bar (ActivityBar.tsx). The
+  // editor is the default and stays mounted under the others.
+  const [activity, setActivity] = useState<ActivityId>('editor');
+  const activityRef = useRef(activity);
+  activityRef.current = activity;
+  // The editor under another view takes no focus and no clicks. Set on the
+  // element, because React 18 renders inert only from a string, which its
+  // types refuse.
+  const editorViewRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    editorViewRef.current?.toggleAttribute('inert', activity !== 'editor');
+  }, [activity]);
+  // Growth: the app's App Store numbers, reviews and listing (src/lib/growth).
+  // Mounted on its first visit and kept, so it is as it was left. A request
+  // picks the section, as the upload dialog's "see how they sell" does.
+  const [growthMounted, setGrowthMounted] = useState(false);
+  const [growthRequest, setGrowthRequest] = useState<GrowthRequest | null>(null);
+  const showGrowth = useCallback((tab?: GrowthTab, options?: GrowthTabOptions) => {
+    setGrowthMounted(true);
+    if (tab) setGrowthRequest((current) => ({ tab, options, nonce: (current?.nonce ?? 0) + 1 }));
+    setActivity('growth');
+  }, []);
+  // Capture: screenshots of the user's app from a simulator or emulator
+  // (src/lib/capture). Mounted on its first visit and kept, like Growth, so
+  // a run of screenshots goes on while the editor is in front. A request
+  // chooses a frame, as the Properties panel's Screenshot from device button does.
+  const [captureMounted, setCaptureMounted] = useState(false);
+  const [captureRequest, setCaptureRequest] = useState<CaptureRequest | null>(null);
+  const showCapture = useCallback((frame?: Omit<CaptureRequest, 'nonce'>) => {
+    setCaptureMounted(true);
+    if (frame) setCaptureRequest((current) => ({ ...frame, nonce: (current?.nonce ?? 0) + 1 }));
+    setActivity('capture');
+  }, []);
+  // Website: the app's own site, made from the open project (src/lib/website).
+  // Mounted on its first visit and kept, like Growth, so a publish goes on
+  // while the editor is in front.
+  const [websiteMounted, setWebsiteMounted] = useState(false);
+  // Store compliance: the App Store Compliance Playbook, read from GitHub on the
+  // view's first visit (src/lib/storeCompliance). Mounted on that visit and kept,
+  // like Growth, so an answer on its way and the screen's place stay.
+  const [complianceMounted, setComplianceMounted] = useState(false);
+  // SEO: how the app's website does in Google and AI answers (src/lib/seo).
+  // Mounted on its first visit and kept, so a check on its way goes on.
+  const [seoMounted, setSeoMounted] = useState(false);
+  // Remove background: cutting people and products out of photos, and the
+  // user's own pictures the palette's Custom tab places (src/lib/cutout).
+  // Mounted on its first visit and kept, so a picture being cut carries on
+  // while the editor is in front. A request picks the picture to show.
+  const [cutoutMounted, setCutoutMounted] = useState(false);
+  const [cutoutRequest, setCutoutRequest] = useState<CutoutRequest | null>(null);
+  const showCutout = useCallback((imageId?: string) => {
+    setCutoutMounted(true);
+    setCutoutRequest((current) => ({ imageId, nonce: (current?.nonce ?? 0) + 1 }));
+    setActivity('cutout');
+  }, []);
+  // While the desktop app runs, Growth keeps the apps synced there fresh and
+  // says when something new turns up (src/lib/growth/monitor.ts). The main
+  // window only: a tab window would sync the same apps a second time.
+  const growthMonitor = useGrowthMonitor({
+    enabled: isTauri() && !isSecondaryWindow,
+    paused: activity === 'growth',
+    onFound: (found) => {
+      // New reviews first: a person is waiting for an answer.
+      const reviewed = found.filter((finding) => finding.reviews.length > 0);
+      if (reviewed.length > 0) {
+        const [first] = reviewed;
+        const count = reviewed.reduce((sum, finding) => sum + finding.reviews.length, 0);
+        const newest = first.reviews[0];
+        const words = (newest.title || newest.body).replace(/\s+/g, ' ').trim();
+        toast({
+          title: reviewed.length === 1 ? `${first.app.name}: ${count === 1 ? 'a new review' : `${count} new reviews`}` : `${count} new reviews in Growth`,
+          description: `${newest.rating} star${newest.rating === 1 ? '' : 's'}: ${words.length > 90 ? `${words.slice(0, 87)}...` : words}`,
+          action: (
+            <ToastAction
+              altText="Open the reviews"
+              onClick={() => {
+                setGrowthSettings({ appId: first.app.id });
+                showGrowth('reviews');
+              }}
+            >
+              Open
+            </ToastAction>
+          ),
+        });
+      }
+      const findings = found.filter((finding) => finding.fresh.length > 0);
+      if (findings.length === 0) return;
+      const [first] = findings;
+      const count = findings.reduce((sum, finding) => sum + finding.fresh.length, 0);
+      toast({
+        title:
+          findings.length === 1
+            ? `${first.app.name}: ${count === 1 ? '1 new insight' : `${count} new insights`}`
+            : `${count} new insights in Growth`,
+        description: first.fresh[0].title,
+        action: (
+          <ToastAction
+            altText="Open the insights"
+            onClick={() => {
+              setGrowthSettings({ appId: first.app.id });
+              showGrowth('insights');
+            }}
+          >
+            Open
+          </ToastAction>
+        ),
+      });
+    },
+    onSummaries: (summaries) => {
+      const [summary] = summaries;
+      toast({
+        title: `Your ${summary.scope.days === 7 ? 'weekly' : 'monthly'} review summary of ${summary.appName} is ready`,
+        description: summary.headline || 'See what people like, dislike and ask for.',
+        action: (
+          <ToastAction
+            altText="Open the review summary"
+            onClick={() => {
+              if (summary.own) setGrowthSettings({ appId: summary.appId });
+              showGrowth('review-summary', { reviewApp: summary.appId });
+            }}
+          >
+            Open
+          </ToastAction>
+        ),
+      });
+    },
+  });
+  // The apps followed under Growth's Competitors are checked twice a day,
+  // in the web build too (src/lib/growth/rivalWatch.ts), and new screenshots
+  // of one of them are announced here. The main window only, like the monitor.
+  const openCompetitors = useCallback(
+    (owner: string, changeId?: string) => {
+      if (owner && getGrowthSettings().appId !== owner) setGrowthSettings({ appId: owner });
+      showGrowth('competitors', changeId ? { rivalChange: changeId } : undefined);
+    },
+    [showGrowth]
+  );
+  // The tracked keywords' daily ranks, checked from the main window only (keywordWatch.ts).
+  useKeywordWatch({ enabled: !isSecondaryWindow });
+  const rivalWatch = useRivalWatch({
+    enabled: !isSecondaryWindow,
+    onFound: (news) => {
+      const [first] = news;
+      // Google Play shows one set for every device; the App Store one per device.
+      const device = storeOf(first.change.appId) === 'playstore' ? 'Google Play' : first.change.kind === 'ipad-screenshots' ? 'iPad' : 'iPhone';
+      const names = Array.from(new Set(news.map((item) => item.name || 'A competitor')));
+      const title =
+        names.length > 1
+          ? `${names.length} competitors changed their screenshots`
+          : news.length === 1
+            ? `${names[0]} changed its ${device} screenshots`
+            : `${names[0]} changed its screenshots`;
+      toast({
+        title,
+        description: names.length === 1 ? 'See the new screenshots next to yours in Growth.' : `${names.join(', ')}. See the new screenshots next to yours in Growth.`,
+        action: (
+          <ToastAction altText="Compare the new screenshots with yours" onClick={() => openCompetitors(first.owner, first.change.id)}>
+            Compare
+          </ToastAction>
+        ),
+      });
+    },
+  });
+  const selectActivity = useCallback(
+    (next: ActivityId) => {
+      if (next !== 'growth') {
+        if (next === 'capture') setCaptureMounted(true);
+        if (next === 'website') setWebsiteMounted(true);
+        if (next === 'compliance') setComplianceMounted(true);
+        if (next === 'seo') setSeoMounted(true);
+        if (next === 'cutout') setCutoutMounted(true);
+        setActivity(next);
+        return;
+      }
+      // With new insights waiting, Growth opens on them, in an app that has
+      // some; with new competitor screenshots, on Competitors.
+      if (growthMonitor.appIds.length > 0) {
+        if (!growthMonitor.appIds.includes(getGrowthSettings().appId ?? '')) {
+          setGrowthSettings({ appId: growthMonitor.appIds[0] });
+        }
+        showGrowth('insights');
+      } else if (rivalWatch.news.length > 0) {
+        openCompetitors(rivalWatch.news[0].owner);
+      } else {
+        showGrowth();
+      }
+    },
+    [growthMonitor.appIds, rivalWatch.news, openCompetitors, showGrowth]
+  );
+  // Languages the Growth window asked for, ticked when the language manager opens.
+  const [languagePreselect, setLanguagePreselect] = useState<string[] | undefined>(undefined);
   // The App Store header and search dialog. Opened from the store preview, it
   // closes the preview (a Radix dialog cannot sit above that overlay) and puts
   // it back once the art is on the canvas.
   const [isCreativeDialogOpen, setIsCreativeDialogOpen] = useState(false);
   const creativeReturnsToStoreRef = useRef(false);
+  // The app icon window (appIcon/AppIconStudioDialog.tsx), the icon it is on,
+  // and whether the live preview over the canvas was closed this sitting.
+  const [isAppIconOpen, setIsAppIconOpen] = useState(false);
+  const [appIconBoardId, setAppIconBoardId] = useState<string | null>(null);
+  const [appIconLiveHidden, setAppIconLiveHidden] = useState(false);
   // Seeds the export dialog's "Selected artboard only" box. The toolbar's
   // Download opens the dialog project-wide; an artboard's own Download opens
   // it already scoped to that board.
@@ -1675,6 +2007,14 @@ export function OpenScreenshotGeneratorLayout() {
   // Set when the run is scoped to one text element (the properties panel
   // button); null means the dialog translates artboards as before.
   const [translateElementId, setTranslateElementId] = useState<string | null>(null);
+  // A key added in the AI panel after the editor opened changes who
+  // translates, and the dialogs name that engine. A dialog opened before the
+  // first look for Claude Code and Codex starts it, and updates when it lands.
+  useEffect(() => {
+    if (!isTranslateDialogOpen && !isLanguageManagerOpen && !isTranslationTableOpen) return;
+    refreshTranslationEngines();
+    detectTranslateEngines();
+  }, [isTranslateDialogOpen, isLanguageManagerOpen, isTranslationTableOpen, refreshTranslationEngines]);
 
   const handleTranslateArtboard = (artboardId: string) => {
     handleArtboardSelection(artboardId);
@@ -1695,9 +2035,22 @@ export function OpenScreenshotGeneratorLayout() {
     setIsExportDialogOpen(true);
   };
 
+  // The Properties panel names its element by id alone. Opening a project
+  // makes ids unique across it (ensureUniqueElementIds); should two ever
+  // coincide, the one on the active artboard is meant.
+  const artboardHoldingElement = (boards: ArtboardState[], elementId: string) =>
+    boards.find((ab) => ab.id === activeArtboardId && ab.elements.some((el) => el.id === elementId)) ??
+    boards.find((ab) => ab.elements.some((el) => el.id === elementId));
+
   const handleTranslateTextElement = (elementId: string) => {
     if (hasLocales(artboardsRef.current)) {
-      void translateScopeIntoActiveLocale({ elementIds: [elementId] }, 'Translate Element');
+      // This run writes over what a person typed, so it names the element's
+      // artboard as well as its id and can reach nothing else.
+      const owner = artboardHoldingElement(artboardsRef.current, elementId);
+      void translateScopeIntoActiveLocale(
+        { elementIds: [elementId], ...(owner ? { artboardIds: [owner.id] } : {}) },
+        'Translate Element'
+      );
       return;
     }
     setTranslateElementId(elementId);
@@ -1711,10 +2064,11 @@ export function OpenScreenshotGeneratorLayout() {
       // still means the states list. Anything else falls back to Properties.
       const storedTab = window.localStorage.getItem(RIGHT_DOCK_TAB_KEY);
       if (storedTab === 'history' || storedTab === 'versions') setRightDockTab(storedTab);
-      // Only while the Agent tab is on. A stored 'agent' with no Agent tab would
-      // leave the strip on Properties with the state still saying Agent, and
-      // Radix does not report a click on the tab it already shows.
-      else if (storedTab === 'agent' && readAgentPanelEnabled()) setRightDockTab('agent');
+      // Only where there is an Agent tab: the desktop app's main window. A
+      // stored 'agent' with no Agent tab would leave the strip on Properties
+      // with the state still saying Agent, and Radix does not report a click
+      // on the tab it already shows.
+      else if (storedTab === 'agent' && isTauri() && !isSecondaryWindow) setRightDockTab('agent');
       const stored = parseInt(window.localStorage.getItem(RIGHT_DOCK_LAYERS_HEIGHT_KEY) ?? '', 10);
       if (Number.isFinite(stored)) {
         setLayersSectionHeight(Math.max(LAYERS_SECTION_MIN, Math.min(700, stored)));
@@ -1765,26 +2119,17 @@ export function OpenScreenshotGeneratorLayout() {
 
   // The Claude Code chat. It lives in a module store, because nothing that
   // shows it lives long enough to own it (src/lib/claudeCode/store.ts). The
-  // layout reads it to feed the Agent tab, and to show that tab at all: only
-  // in the desktop app, and only once the user has picked Claude Code.
+  // layout reads it to feed the Agent tab, and to show that tab at all: in
+  // the desktop app, always, so the agent can work on any open project.
   const claudeAgentState = useClaudeAgent();
   // Not in a window a tab was moved into: the agent's events are signed for
   // the main window only (rule 37), so its chat could never hear back there.
-  const agentEnabled = claudeAgentState.available && claudeAgentState.panelEnabled && !isSecondaryWindow;
+  const agentEnabled = claudeAgentState.available && !isSecondaryWindow;
   // True while handleStartClaudeCode is storing screenshots and making the
   // project. Dismissing the dialog then would start a second, blank project
   // on a fresh visit (see the dialog's onOpenChange), or switch the user away
   // from the one the agent is about to be told is open.
   const claudeStartingRef = useRef(false);
-  // A relaunch brings the tab back with no idea whether the chat's CLI is
-  // still installed and signed in. Ask once; the store keeps the answer a
-  // minute. Codex is asked only for a Codex chat, since asking starts it.
-  const agentKind = claudeAgentState.chat.agent;
-  useEffect(() => {
-    if (!agentEnabled) return;
-    void claudeAgent.detect();
-    if (agentKind === 'codex') void claudeAgent.detectCodex();
-  }, [agentEnabled, agentKind]);
   // The layers on the clipboard, copied in this window or another (elementClipboard.ts).
   const elementClipboard = useElementClipboard();
   const router = useRouter();
@@ -1816,7 +2161,20 @@ export function OpenScreenshotGeneratorLayout() {
 
     loadAvailableProjects();
   }, [toast]);
-  
+
+  // Matching designs with the on-device model (semanticMatching.ts) downloads
+  // its model in the background once the app is open with its designs
+  // loaded, so it is there by the time someone opens Quick start. The designs'
+  // bank hashes go with it, for the check before anything downloads. Off in
+  // Settings, nothing is built and nothing starts. A window opened for a tab
+  // takes part too: one window downloads at a time (a Web Lock).
+  const [templateMatchingOn] = useEditorPreference('templateMatching');
+  useEffect(() => {
+    if (isLoadingProjects || !templateMatchingOn || availableProjects.length === 0) return;
+    setMatchingApp({ open: true, catalog: matchingCatalogOf(availableProjects) });
+  }, [isLoadingProjects, templateMatchingOn, availableProjects]);
+  useEffect(() => () => setMatchingApp({ open: false }), []);
+
   useEffect(() => {
     const fetchRecentProjects = async () => {
       try {
@@ -1875,6 +2233,34 @@ export function OpenScreenshotGeneratorLayout() {
     };
     // On mount only; the command is one-shot on the Rust side.
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Template pictures come from the web (templatePictures.ts). One that failed
+  // while offline is asked for again when the app is back online or in front,
+  // so the canvas recovers without a reload.
+  useEffect(() => watchForReconnect(), []);
+
+  // The desktop app downloads, once per launch and after start-up, the
+  // template pictures that saved projects use. A project made in a version
+  // that carried every picture then keeps working offline after an update,
+  // once the app has been opened online.
+  useEffect(() => {
+    if (!isTauri()) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void (async () => {
+        const paths = new Set<string>();
+        await db.projects.each((project) => collectTemplatePictures(project, paths));
+        if (cancelled || !paths.size) return;
+        const { invoke } = await import('@tauri-apps/api/core');
+        const missing = await invoke<string[]>('abs_web_files_missing', { paths: [...paths] });
+        if (!cancelled) await prefetchTemplatePictures(missing);
+      })().catch((error) => console.warn('Could not download the pictures saved projects use', error));
+    }, 10_000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, []);
 
   // --- 1. On mount, check for projectId in URL and set as activeProjectId ---
@@ -2091,12 +2477,18 @@ export function OpenScreenshotGeneratorLayout() {
    * stops there instead of emptying a project that is already saved.
    */
   const pushToHistory = (newArtboardsState: ArtboardState[], change?: HistoryChange, startsProject = false) => {
-    const trimmed = history.slice(0, historyIndex + 1);
+    // The stack as it stands, an entry pushed earlier in this task included:
+    // read from the last drawing, two commits made before React drew the first
+    // became one undo step.
+    const trimmed = historyRef.current.slice(0, historyIndexRef.current + 1);
     const previous = trimmed[trimmed.length - 1];
     const described = change ?? describeArtboardsChange(previous?.artboards ?? [], newArtboardsState);
     if (startsProject) {
-      setHistory([makeHistoryEntry(newArtboardsState, described ?? namedChange('New Document', 'open'))]);
+      const first = [makeHistoryEntry(newArtboardsState, described ?? namedChange('New Document', 'open'))];
+      setHistory(first);
       setHistoryIndex(0);
+      historyRef.current = first;
+      historyIndexRef.current = 0;
       return;
     }
     // Nothing actually moved (a re-save, a no-op update): leave the stack alone
@@ -2128,6 +2520,8 @@ export function OpenScreenshotGeneratorLayout() {
 
     setHistory(next);
     setHistoryIndex(next.length - 1);
+    historyRef.current = next;
+    historyIndexRef.current = next.length - 1;
   };
 
   // Add the missing handleDeleteProject function
@@ -2333,6 +2727,7 @@ export function OpenScreenshotGeneratorLayout() {
   // Assigned in the tab block: the tab session, with the active tab's view,
   // and the agent chat.
   const beforeWindowCloseRef = useRef<() => Promise<unknown>>(() => Promise.resolve());
+  const cutoutFlushRef = useRef<(() => Promise<boolean>) | null>(null);
   // Installing an update ends the process without the close hook below ever
   // running, so Rust asks every editor window to write its edits first, and
   // calls the install off when one cannot (src-tauri/src/updater.rs).
@@ -2509,8 +2904,17 @@ export function OpenScreenshotGeneratorLayout() {
       return false;
     }
     commitRefusalRef.current = null;
-    const repositionedArtboards = calculateArtboardPositions(updatedArtboards);
+    // A language's own screenshot or recording keeps its size and length when
+    // this commit changes the base one's (keepLanguageMediaDetails).
+    const repositionedArtboards = calculateArtboardPositions(
+      keepLanguageMediaDetails(artboardsRef.current, updatedArtboards)
+    );
     setArtboards(repositionedArtboards); // Update React state first
+    // The document is this one for whatever reads it next, before React draws
+    // it: two drops whose files finished reading in the same moment both read
+    // the boards from the last drawing, and the second commit lost the first
+    // one's picture. pushToHistory does the same for the undo stack.
+    artboardsRef.current = repositionedArtboards;
     noteVersionCheckpoint(repositionedArtboards);
     // Into the room, if there is one. A no-op otherwise, and cheap when there
     // is: the CRDT is handed the whole document but writes only what differs.
@@ -2587,6 +2991,34 @@ export function OpenScreenshotGeneratorLayout() {
       });
     },
     [toast]
+  );
+
+  /**
+   * Strings a translation run or the translations table wrote, put into the
+   * project as it is now, as one undo step. A run reads the project when it
+   * begins and its engine answers seconds or a minute later; the table holds
+   * its strings until Save. In between, an undo, a deleted or pasted layer, a
+   * collaborator's edit or a string typed elsewhere can land, and committing
+   * the document the work began with put every one of them back. So each
+   * string lands only where its layer, its language, the base text it
+   * translates and the text it replaces are as they were when it was written
+   * (landLocaleTextWrites), onto the newest document, through the newest
+   * commit. `serial` is the canvas the work began on: once another document
+   * has gone onto it, nothing lands.
+   */
+  const commitTranslationWrites = useCallback(
+    (writes: LocaleTextWrite[], serial: number, change: HistoryChange): TranslationLanding => {
+      const latest = artboardsRef.current;
+      if (canvasSerialRef.current !== serial) {
+        return { outcome: 'gone', artboards: latest, landed: [], changed: writes };
+      }
+      const landing = landLocaleTextWrites(latest, writes);
+      if (landing.artboards === latest) return { outcome: 'unchanged', ...landing };
+      return handleArtboardsUpdateRef.current(landing.artboards, change)
+        ? { outcome: 'saved', ...landing }
+        : { outcome: 'refused', ...landing };
+    },
+    []
   );
 
   /**
@@ -2946,24 +3378,35 @@ export function OpenScreenshotGeneratorLayout() {
     );
   }, [handleArtboardsUpdate]);
 
+  /** Folds an engine's progress into the readout, naming the engine at work. */
+  const showTranslateProgress = useCallback((progress: TranslateLocalesProgress) => {
+    setTranslateProgress((prev) =>
+      prev
+        ? {
+            ...prev,
+            done: progress.done,
+            total: progress.total,
+            localesDone: progress.localesDone,
+            localeCount: progress.localeCount,
+            phase: 'translating',
+            engineLabel: progress.engine ? engineLabel(progress.engine) : prev.engineLabel,
+          }
+        : prev
+    );
+  }, []);
+
   /**
-   * One machine translation run, shared by the switcher's "Update translations"
-   * and by the translation table's buttons. It never commits: the caller
-   * decides, because the table holds its result until Save.
+   * One translation run into one language, shared by the switcher's "Update
+   * translations", the artboard and Properties translate buttons and the
+   * translation table's buttons. It never commits: the caller decides, because
+   * the table holds its result until Save. `serial` is the canvas the run began
+   * on, for commitTranslationWrites.
    */
   const runLocaleTranslation = useCallback(async (
     locale: string,
     only: 'empty' | 'stale' | 'all',
     scope?: { artboardIds?: string[]; elementIds?: string[]; includeManual?: boolean }
-  ): Promise<ArtboardState[] | null> => {
-    const engines = availableEngines();
-    if (engines.length === 0) {
-      toast({
-        title: 'Translation is not set up',
-        description: 'Add an AI provider key, or type the strings into the translations table.',
-      });
-      return null;
-    }
+  ): Promise<{ result: TranslateIntoLocaleResult; serial: number } | null> => {
     const controller = new AbortController();
     translateAbortRef.current = controller;
     setIsCancellingTranslate(false);
@@ -2971,40 +3414,31 @@ export function OpenScreenshotGeneratorLayout() {
       localeLabel: localeLabel(locale),
       done: 0,
       total: 0,
-      localeIndex: 1,
+      localesDone: 0,
       localeCount: 1,
       phase: 'starting',
     });
     try {
+      // The first run in a window waits here while Claude Code and Codex are
+      // looked for, with the readout already up.
+      const engines = await resolveEngines();
+      if (controller.signal.aborted) return null;
+      if (engines.length === 0) {
+        toast({
+          title: 'Translation is not set up',
+          description: 'Add an AI provider key, or type the strings into the translations table.',
+        });
+        return null;
+      }
+      const serial = canvasSerialRef.current;
       const result = await translateIntoLocale(artboardsRef.current, locale, {
-        engine: engines[0],
+        engines,
         only,
         ...scope,
         signal: controller.signal,
-        onProgress: (done, total) =>
-          setTranslateProgress((prev) =>
-            prev ? { ...prev, done, total, phase: 'translating' } : prev
-          ),
+        onProgress: showTranslateProgress,
       });
-      toast(
-        result.rateLimited
-          ? {
-              title: 'Translation stopped early',
-              description: `Translated ${result.translated}, ${result.failed} left. Wait a minute and run it again.`,
-              variant: 'destructive',
-            }
-          : {
-              title: `Translated ${result.translated} ${result.translated === 1 ? 'string' : 'strings'}`,
-              description:
-                [
-                  result.failed ? `${result.failed} did not come back` : '',
-                  result.skipped ? `${result.skipped} you edited were left alone` : '',
-                ]
-                  .filter(Boolean)
-                  .join('. ') || undefined,
-            }
-      );
-      return result.artboards;
+      return { result, serial };
     } catch (error) {
       // Cancelling is a choice, not a failure, so it does not get an error toast.
       if (controller.signal.aborted) return null;
@@ -3019,7 +3453,47 @@ export function OpenScreenshotGeneratorLayout() {
       setTranslateProgress(null);
       setIsCancellingTranslate(false);
     }
+  }, [showTranslateProgress, toast]);
+
+  /**
+   * What a one-language run came to, in one toast. `saved` is how many of its
+   * strings went in, and `changed` how many were left out because their layer
+   * or text changed while the engine worked.
+   */
+  const toastTranslated = useCallback((result: TranslateIntoLocaleResult, saved: number, changed: number) => {
+    toast(
+      result.rateLimited
+        ? {
+            title: 'Translation stopped early',
+            description: `Translated ${saved}, ${result.failed} left. Wait a minute and run it again.`,
+            variant: 'destructive',
+          }
+        : {
+            title: `Translated ${saved} ${saved === 1 ? 'string' : 'strings'}`,
+            description:
+              [
+                result.failed ? `${result.failed} did not come back` : '',
+                result.failed && result.error ? result.error.replace(/\.$/, '') : '',
+                result.skipped ? `${result.skipped} you edited were left alone` : '',
+                changed ? `${changed} changed during the translation and were left as they are` : '',
+              ]
+                .filter(Boolean)
+                .join('. ') || undefined,
+          }
+    );
   }, [toast]);
+
+  /** A one-language run's strings saved as one step (commitTranslationWrites), and said so. */
+  const saveLocaleRun = useCallback((run: { result: TranslateIntoLocaleResult; serial: number }, change: HistoryChange) => {
+    const landing = commitTranslationWrites(run.result.writes, run.serial, change);
+    if (landing.outcome === 'gone') {
+      toast({ title: 'The translation was not saved', description: UNSAVED_RESULT_REASONS.opening, variant: 'destructive' });
+    } else if (landing.outcome === 'refused') {
+      toastUnsavedResult('The translation was not saved');
+    } else {
+      toastTranslated(run.result, landing.landed.length, landing.changed.length);
+    }
+  }, [commitTranslationWrites, toast, toastTranslated, toastUnsavedResult]);
 
   /**
    * What the artboard toolbar's and the Properties panel's translate buttons do
@@ -3044,13 +3518,9 @@ export function OpenScreenshotGeneratorLayout() {
       });
       return;
     }
-    const next = await runLocaleTranslation(locale, 'all', { ...scope, includeManual: true });
-    if (next && next !== artboardsRef.current) {
-      if (!handleArtboardsUpdate(next, namedChange(label, 'translate', localeLabel(locale)))) {
-        toastUnsavedResult('The translation was not saved');
-      }
-    }
-  }, [handleArtboardsUpdate, runLocaleTranslation, toast, toastUnsavedResult]);
+    const run = await runLocaleTranslation(locale, 'all', { ...scope, includeManual: true });
+    if (run) saveLocaleRun(run, namedChange(label, 'translate', localeLabel(locale)));
+  }, [runLocaleTranslation, saveLocaleRun, toast]);
 
   /** Asks the running translation to stop. The dialog stays up until it has. */
   const handleCancelTranslation = useCallback(() => {
@@ -3069,53 +3539,15 @@ export function OpenScreenshotGeneratorLayout() {
     // Passing undefined strips `localization` off every board, which puts a
     // project whose last language was just removed back to being byte-identical
     // to one that never had any.
-    let boards = normalizeLocalization(
+    const boards = normalizeLocalization(
       setLocalization(artboardsRef.current, next.locales.length > 0 ? next : undefined)
     );
-    if (opts.machineTranslate && opts.addedLocales.length > 0 && availableEngines().length > 0) {
-      const controller = new AbortController();
-      translateAbortRef.current = controller;
-      setIsCancellingTranslate(false);
-      try {
-        // Sequential, not Promise.all: the engines share one rate-limit budget.
-        for (const [index, code] of opts.addedLocales.entries()) {
-          if (controller.signal.aborted) break;
-          setTranslateProgress({
-            localeLabel: localeLabel(code),
-            done: 0,
-            total: 0,
-            localeIndex: index + 1,
-            localeCount: opts.addedLocales.length,
-            phase: 'starting',
-          });
-          try {
-            const done = await translateIntoLocale(boards, code, {
-              engine: availableEngines()[0],
-              only: 'empty',
-              signal: controller.signal,
-              onProgress: (doneCount, total) =>
-                setTranslateProgress((prev) =>
-                  prev ? { ...prev, done: doneCount, total, phase: 'translating' } : prev
-                ),
-            });
-            boards = done.artboards;
-          } catch (error) {
-            // One language failing must not cost the user the languages
-            // themselves, so the loop keeps going and the config still commits.
-            console.error('Could not machine translate into', code, error);
-          }
-        }
-      } finally {
-        translateAbortRef.current = null;
-        setTranslateProgress(null);
-        setIsCancellingTranslate(false);
-      }
-    }
-    const landed = handleArtboardsUpdate(
-      boards,
-      namedChange('Add Languages', 'translate', `${next.locales.length} languages`)
-    );
-    if (!landed) {
+    // The languages go in at once, as a step of their own: they are what the
+    // person picked, and drafting them below can take a minute. Held back until
+    // the drafts came in, they were committed with the document as it was when
+    // the run began, which put back whatever was undone, deleted or edited
+    // meanwhile. A language that fails to draft never costs the language.
+    if (!handleArtboardsUpdate(boards, namedChange('Add Languages', 'translate', `${next.locales.length} languages`))) {
       toastUnsavedResult('The languages were not saved');
       return;
     }
@@ -3125,9 +3557,94 @@ export function OpenScreenshotGeneratorLayout() {
     if (viewing && !next.locales.some((entry) => entry.code === viewing)) {
       handleSelectLocale(null);
     }
-  }, [handleArtboardsUpdate, handleSelectLocale, toastUnsavedResult]);
+    if (!opts.machineTranslate || opts.addedLocales.length === 0) return;
 
+    // The drafts are the second step: read off the project with its new
+    // languages, saved onto the project as it is when the engine answers.
+    let missed: { strings: number; rateLimited: boolean; error?: string } | null = null;
+    let landing: TranslationLanding | null = null;
+    const controller = new AbortController();
+    translateAbortRef.current = controller;
+    setIsCancellingTranslate(false);
+    setTranslateProgress({
+      localeLabel: opts.addedLocales.map(localeLabel).join(', '),
+      done: 0,
+      total: 0,
+      localesDone: 0,
+      localeCount: opts.addedLocales.length,
+      phase: 'starting',
+    });
+    try {
+      // Every language in one run: an AI of the user's own takes several at
+      // once, and our server still gets one request at a time.
+      const engines = await resolveEngines();
+      if (engines.length > 0 && !controller.signal.aborted) {
+        const serial = canvasSerialRef.current;
+        const run = await translateIntoLocales(artboardsRef.current, opts.addedLocales, {
+          engines,
+          only: 'empty',
+          signal: controller.signal,
+          onProgress: showTranslateProgress,
+        });
+        const failed = run.locales.reduce((sum, entry) => sum + entry.failed, 0);
+        const reason = run.locales.find((entry) => entry.error)?.error;
+        if (!controller.signal.aborted && (failed > 0 || reason)) {
+          missed = { strings: failed, rateLimited: run.locales.some((entry) => entry.rateLimited), error: reason };
+        }
+        for (const entry of run.locales) {
+          if (entry.error) console.error('Could not translate into', entry.locale, entry.error);
+        }
+        landing = commitTranslationWrites(
+          run.writes,
+          serial,
+          namedChange('Translate', 'translate', opts.addedLocales.map(localeLabel).join(', '))
+        );
+      }
+    } finally {
+      translateAbortRef.current = null;
+      setTranslateProgress(null);
+      setIsCancellingTranslate(false);
+    }
+    if (landing?.outcome === 'gone') {
+      toast({ title: 'The translations were not saved', description: UNSAVED_RESULT_REASONS.opening, variant: 'destructive' });
+      return;
+    }
+    if (landing?.outcome === 'refused') {
+      toastUnsavedResult('The translations were not saved');
+      return;
+    }
+    const changed = landing?.changed.length ?? 0;
+    const alsoChanged = changed
+      ? ` ${changed} more changed during the translation and ${changed === 1 ? 'was' : 'were'} left as ${changed === 1 ? 'it is' : 'they are'}.`
+      : '';
+    if (missed) {
+      // The engine's own reason says what to do (sign in, wait, type them in),
+      // so the table's button is only offered when there is none.
+      toast({
+        title: missed.rateLimited
+          ? 'Translation stopped early'
+          : missed.strings > 0
+            ? `${missed.strings} ${missed.strings === 1 ? 'string was' : 'strings were'} not translated`
+            : 'Some languages were not translated',
+        description:
+          (missed.rateLimited
+            ? 'Wait a minute, then use Translate empty in the translations table.'
+            : missed.error ?? 'Use Translate empty in the translations table to try again.') + alsoChanged,
+        variant: 'destructive',
+      });
+    } else if (changed) {
+      toast({
+        title: `${changed} ${changed === 1 ? 'string was' : 'strings were'} left as ${changed === 1 ? 'it is' : 'they are'}`,
+        description: 'They changed during the translation. Use Translate empty in the translations table to draft them.',
+      });
+    }
+  }, [commitTranslationWrites, handleArtboardsUpdate, handleSelectLocale, showTranslateProgress, toast, toastUnsavedResult]);
+
+  // The canvas the translations table opened on: its strings are saved only
+  // into that document (commitTranslationWrites).
+  const translationTableSerialRef = useRef(0);
   const handleOpenTranslations = useCallback((filter: 'all' | 'untranslated' = 'all') => {
+    translationTableSerialRef.current = canvasSerialRef.current;
     setTranslationTableLocale(activeLocaleRef.current);
     setTranslationTableFilter(filter);
     setIsTranslationTableOpen(true);
@@ -3144,21 +3661,42 @@ export function OpenScreenshotGeneratorLayout() {
       });
       return;
     }
-    const next = await runLocaleTranslation(locale, 'stale');
-    if (next && next !== artboardsRef.current) {
-      if (!handleArtboardsUpdate(next, namedChange('Update Translations', 'translate', localeLabel(locale)))) {
-        toastUnsavedResult('The translation was not saved');
-      }
-    }
-  }, [handleArtboardsUpdate, runLocaleTranslation, toast, toastUnsavedResult]);
+    const run = await runLocaleTranslation(locale, 'stale');
+    if (run) saveLocaleRun(run, namedChange('Update Translations', 'translate', localeLabel(locale)));
+  }, [runLocaleTranslation, saveLocaleRun, toast]);
+
+  // The translation table's buttons. Nothing is saved here: the table shows
+  // the run and keeps its strings, which go in with everything else on Save.
+  const runTableTranslation = useCallback(async (locale: string, only: 'empty' | 'stale') => {
+    const run = await runLocaleTranslation(locale, only);
+    if (!run) return null;
+    toastTranslated(run.result, run.result.translated, 0);
+    return { artboards: run.result.artboards, writes: run.result.writes };
+  }, [runLocaleTranslation, toastTranslated]);
 
   // One commit for a whole bulk-entry session, so undo restores all of it. The
-  // table closes on Save, so a commit turned down has to say so here.
-  const handleSaveTranslations = useCallback((next: ArtboardState[], editedCount: number) => {
-    if (!handleArtboardsUpdate(next, namedChange('Edit Translations', 'translate', `${editedCount} strings`))) {
+  // table holds its strings until Save, so they go into the project as it is
+  // then (commitTranslationWrites), and the table closes on Save, so what did
+  // not go in has to be said here.
+  const handleSaveTranslations = useCallback((writes: LocaleTextWrite[], editedCount: number) => {
+    const landing = commitTranslationWrites(
+      writes,
+      translationTableSerialRef.current,
+      namedChange('Edit Translations', 'translate', `${editedCount} strings`)
+    );
+    if (landing.outcome === 'gone') {
+      toast({ title: 'The translations were not saved', description: UNSAVED_RESULT_REASONS.opening, variant: 'destructive' });
+    } else if (landing.outcome === 'refused') {
       toastUnsavedResult('The translations were not saved');
+    } else if (landing.changed.length > 0) {
+      const count = landing.changed.length;
+      toast({
+        title: `${count} ${count === 1 ? 'string was' : 'strings were'} not saved`,
+        description: 'Their layer or text changed in the project while the table was open. Open the table again to see them as they are now.',
+        variant: 'destructive',
+      });
     }
-  }, [handleArtboardsUpdate, toastUnsavedResult]);
+  }, [commitTranslationWrites, toast, toastUnsavedResult]);
 
   /** Drops one override key, handing that row back to the base language. */
   const handleResetLocaleField = useCallback((
@@ -3177,12 +3715,14 @@ export function OpenScreenshotGeneratorLayout() {
       const override = forLocale?.[elementId];
       if (!forLocale || !override || override[field] === undefined) return board;
       changed = true;
-      const { [field]: _dropped, origin, sourceHash, ...rest } = override;
+      // A screenshot or recording goes back with what described it; a language
+      // that had none of its own keeps its own trim and sound.
+      const kept = withoutLanguageField(override, field);
       const nextForLocale = { ...forLocale };
       // Nothing localizable left means the element is fully inherited again, so
       // the row goes rather than lingering as an empty marker.
-      if (Object.keys(rest).length === 0) delete nextForLocale[elementId];
-      else nextForLocale[elementId] = { ...rest, origin, sourceHash };
+      if (!kept) delete nextForLocale[elementId];
+      else nextForLocale[elementId] = kept;
       const localized = { ...board.localized };
       if (Object.keys(nextForLocale).length > 0) localized[locale] = nextForLocale;
       else delete localized[locale];
@@ -3646,6 +4186,39 @@ export function OpenScreenshotGeneratorLayout() {
   );
 
   /**
+   * The eye in the Layers panel: hide or show one layer from its own row, or
+   * every layer of a group from the group's row. One commit either way, so
+   * one undo brings a whole group back.
+   */
+  const handleSetLayersHidden = useCallback(
+    (elementIds: string[], hidden: boolean) => {
+      if (!activeArtboardId || elementIds.length === 0) return;
+      const board = artboardsRef.current.find((ab) => ab.id === activeArtboardId);
+      if (!board) return;
+      const asked = new Set(elementIds);
+      const changing = board.elements.filter((el) => asked.has(el.id) && !!el.hidden !== hidden);
+      if (changing.length === 0) return;
+      const elements = board.elements.map((el) => {
+        if (!asked.has(el.id) || !!el.hidden === hidden) return el;
+        if (hidden) return { ...el, hidden: true } as ArtboardElement;
+        // Shown is the absence of the flag, as it is in every saved project.
+        const shown = { ...el } as ArtboardElement;
+        delete shown.hidden;
+        return shown;
+      });
+      handleArtboardsUpdate(
+        artboardsRef.current.map((ab) => (ab.id === activeArtboardId ? { ...ab, elements } : ab)),
+        namedChange(
+          hidden ? 'Hide' : 'Show',
+          'edit',
+          changing.length === 1 ? getElementDisplayName(changing[0]) : `${changing.length} layers`
+        )
+      );
+    },
+    [activeArtboardId, handleArtboardsUpdate]
+  );
+
+  /**
    * Put the selection's bounding box at an exact spot on the board.
    *
    * The whole arrangement travels: every member keeps its place relative to the
@@ -3746,6 +4319,10 @@ export function OpenScreenshotGeneratorLayout() {
   // The mockup platform and canvas size drive the toolbar's format label and
   // checkmarks. Mixed projects have no active format.
   const activeDeviceFormat = useMemo(() => {
+    // An iPad, tablet or Mac sized project is that device's, whatever frames
+    // it shows: a set made for the iPad can keep its phone frames.
+    const bySize = ownFormatOf(artboards);
+    if (bySize && SIZE_DECIDES_FORMAT.has(bySize)) return bySize;
     const format = detectArtboardsFormat(artboards);
     if (format === 'ios') {
       const largePreset = DEVICE_FORMAT_PRESETS.find((preset) => preset.id === 'ios-large');
@@ -3762,34 +4339,90 @@ export function OpenScreenshotGeneratorLayout() {
     return format === 'mixed' ? null : format;
   }, [artboards]);
 
-  // Convert the whole project to a device format: resize every artboard to
-  // the format's store-correct canvas (content uniformly scaled and
-  // re-centered) and swap mockups to the format's device. One
-  // handleArtboardsUpdate call = one history entry, so undo restores the
+  // Convert the whole project to a device format: every screenshot artboard is
+  // laid out again for the format's store size (src/lib/deviceSets/, with any
+  // layout or screenshot picked for it in the Every device view) and its
+  // mockups swapped to the format's devices. Header and search art keeps
+  // Apple's size; a Watch artboard or a feature graphic is scaled as before.
+  // One handleArtboardsUpdate call = one history entry, so undo restores the
   // previous format exactly.
-  const handleSelectDeviceFormat = (preset: DeviceFormatPreset) => {
-    const { artboards: converted, resized, swapped, skipped } = convertArtboardsToFormat(artboards, preset);
+  const handleSelectDeviceFormat = async (preset: DeviceFormatPreset) => {
+    // Laid out by measuring its text, so the faces it draws in come first.
+    await facesReady(artboardsRef.current);
+    const source = artboardsRef.current;
+    // Laid out the way Every device shows it, every language included, with
+    // what was chosen for the other devices kept.
+    const converted = projectForDevice(source, preset.id, measureText, { keepChoices: true });
+    const resized = converted.filter(
+      (board, index) => board.size.width !== source[index].size.width || board.size.height !== source[index].size.height
+    ).length;
+    const devicesBefore = new Map(
+      source.flatMap((board) => board.elements).filter((el) => el.type === 'device').map((el) => [el.id, (el as DeviceFrameElementProps).deviceType])
+    );
+    const swapped = converted
+      .flatMap((board) => board.elements)
+      .filter((el) => el.type === 'device' && devicesBefore.get(el.id) !== (el as DeviceFrameElementProps).deviceType).length;
     if (resized === 0 && swapped === 0) {
       toast({
         title: "Nothing to convert",
-        description: `Artboards are already ${preset.artboard.width}×${preset.artboard.height} with ${preset.label} mockups${skipped > 0 ? ` (${skipped} generic tablet/desktop/custom mockup(s) left as-is)` : ''}.`,
+        description: `Your screenshots are already ${preset.artboard.width}×${preset.artboard.height} with ${preset.label} devices.`,
       });
       return;
     }
     // Every board resized and every mockup swapped in one commit: undo covers
     // it, but only until the tab is closed.
-    void writeVersion(artboardsRef.current, `Before ${preset.label}`, 'safety');
+    void writeVersion(source, `Before ${preset.label}`, 'safety');
     if (!handleArtboardsUpdate(converted, namedChange(`Convert to ${preset.label}`, 'device'))) return;
     trackDeviceFormatSelected({ format: preset.id, formatLabel: preset.label });
     const parts = [
-      resized > 0 ? `${resized} artboard(s) resized to ${preset.artboard.width}×${preset.artboard.height}` : '',
-      swapped > 0 ? `${swapped} mockup(s) swapped` : '',
-      skipped > 0 ? `${skipped} left as-is (no equivalent)` : '',
+      resized > 0 ? `${resized} screenshot${resized === 1 ? ' is' : 's are'} now ${preset.artboard.width}×${preset.artboard.height}` : '',
+      swapped > 0 ? `${swapped} device${swapped === 1 ? '' : 's'} changed to fit` : '',
     ].filter(Boolean);
     toast({
-      title: `Converted to ${preset.label}`,
-      description: `${parts.join(', ')}. Undo reverts everything.`,
+      title: `Changed to ${preset.label}`,
+      description: `${parts.join(', and ')}. Undo puts everything back.`,
     });
+  };
+
+  // The Every device view writes through the same door as every other edit,
+  // applying its change to the project as it is now: an upload that took a
+  // moment must not undo what was changed meanwhile. A write that began on
+  // another document than the one on the canvas now is turned down.
+  const handleEveryDeviceCommit = (
+    change: (current: ArtboardState[]) => ArtboardState[],
+    label: string,
+    token?: number
+  ) => {
+    if (token !== undefined && token !== canvasSerialRef.current) return false;
+    return !!handleArtboardsUpdate(change(artboardsRef.current), namedChange(label, 'device'));
+  };
+
+  // One device's set as a project of its own, opened in a new tab: the
+  // artboards laid out for the device in every language, free to change.
+  const handleOpenDeviceSetAsProject = async (format: DeviceFormat) => {
+    const target = deviceSetTarget(format);
+    if (!target) return;
+    await facesReady(artboardsRef.current);
+    const projectData = calculateArtboardPositions(projectForDevice(artboardsRef.current, format, measureText));
+    const projectName = `${currentProjectName} (${target.name})`;
+    const projectId = `project_${Date.now()}`;
+    try {
+      await db.projects.put({ id: projectId, name: projectName, timestamp: new Date(), projectData: JSON.parse(JSON.stringify(projectData)) });
+      setRecentProjects(await fetchRecentProjectMetas());
+      const opened = await loadProjectFromData(projectData, projectName, projectId);
+      if (!opened) {
+        toast({
+          title: "The new project couldn't open",
+          description: `"${projectName}" was saved. Open it from Recent projects.`,
+          variant: "destructive",
+        });
+        return;
+      }
+      toast({ title: `"${projectName}" is open`, description: 'Change it however you like. Your first project stays the same.' });
+    } catch (error) {
+      console.error('Could not make the device set project', error);
+      toast({ title: "The new project wasn't made", description: 'Please try again, or export the screenshots instead.', variant: 'destructive' });
+    }
   };
 
   // Add handler for renaming element from layers panel. A layer name is not
@@ -3861,6 +4494,9 @@ export function OpenScreenshotGeneratorLayout() {
     if (artboardComponent && typeof artboardComponent.addElement === 'function') {
       const newElementId = artboardComponent.addElement(type, subType, dropPosition, styleProps);
       if (newElementId) {
+        if (type === 'image' && typeof styleProps?.libraryId === 'string' && styleProps.libraryId.startsWith(CUSTOM_PREFIX)) {
+          void markLibraryImagePlaced(styleProps.libraryId.slice(CUSTOM_PREFIX.length));
+        }
         setSelectedElementIdOnActiveArtboard(newElementId);
         setActiveArtboardId(artboardId);
       }
@@ -3931,14 +4567,35 @@ export function OpenScreenshotGeneratorLayout() {
    * Screenshots dragged from the desktop straight onto the canvas.
    *
    * The in-editor door to the same idea as the start dialog: the files land in
-   * the empty device frames this project already has, in reading order, and
-   * anything left over becomes an image element where it was dropped.
+   * the device frames this project already has. The frame under the pointer
+   * comes first, whatever it shows, so dropping on a frame replaces its
+   * screenshot; then the free frames in reading order, a watch face taking
+   * only a watch screenshot. Each frame keeps the new picture's size. Anything
+   * left over becomes an image element where it was dropped.
    *
    * Deliberately NOT a useCallback: it is only ever called from an inline arrow
    * on CanvasArea, so a stable identity buys nothing, and a dependency array
    * here froze a stale `currentProjectName` into the closure. Dropping a file
    * right after renaming a project then wrote the OLD name back into the Dexie
    * row and broadcast it to every peer in a live session.
+   *
+   * Reading the files takes a moment, and anything can change meanwhile, so
+   * what the drop is for is noted at the drop itself: what lay under the
+   * pointer (`target`, read by CanvasArea; looked up after the read, a scroll
+   * had put another artboard there), the document on the canvas, the language
+   * on screen, and the drop's place in line. Once the files are read it works
+   * on the document as it is then (artboardsRef, the active artboard's ref,
+   * handleArtboardsUpdateRef), so an edit made meanwhile stays. Three rules
+   * follow from that:
+   * - A drop whose document has left the canvas places nothing. Placed anyway,
+   *   a picture dropped on one project's phone went into the first free phone
+   *   of the project opened while it was read.
+   * - In another language than the base one, the frames are picked by what they
+   *   show in that language, and a screenshot goes in as that language's, the
+   *   way a frame's own upload does (commitView). Written to the base, it
+   *   changed the English screenshot under the French one on screen.
+   * - A frame that a later drop has filled, in that language, keeps that drop's
+   *   picture. A slow first drop on a frame replaced the quicker second one.
    *
    * Three things here are load-bearing. Every file is stored once through
    * saveImageBlobAsset and referenced as `asset:<id>`, never inlined as base64,
@@ -3950,24 +4607,61 @@ export function OpenScreenshotGeneratorLayout() {
    * inset, matching DeviceFrameElement and the properties panel; insetting a
    * predefined frame reveals its black screen as a fake bezel.
    */
-  const handleCanvasImageDrop = async (files: File[], point: Point) => {
-    if (files.length === 0 || artboards.length === 0) return;
+  // How many canvas drops there have been, and for each frame in each language
+  // the number of the drop that last put a picture in it.
+  const canvasDropCountRef = useRef(0);
+  const canvasDropFilledRef = useRef(new Map<string, number>());
+  const handleCanvasImageDrop = async (listing: Promise<File[]>, target: CanvasDropTarget) => {
+    const serial = canvasSerialRef.current;
+    // The language the drop is made in: one added to the project and on
+    // screen, or null for the base one. Everything below uses this one value:
+    // read again later, a drop made in French while French had no screenshot of
+    // its own yet counted as a base-language drop.
+    const shown = activeLocaleRef.current;
+    const language = shown && getProjectLocales(artboardsRef.current).some((entry) => entry.code === shown) ? shown : null;
+    const autoDetach = !!language && localeEditScopeRef.current === 'local';
+    const dropNumber = ++canvasDropCountRef.current;
+    const files = await listing.catch(() => [] as File[]);
+    if (files.length === 0 || artboardsRef.current.length === 0) return;
     {
       const stored = await Promise.all(
         files.map(async (file) => {
           try {
             const asset = await saveImageBlobAsset(file, { name: file.name });
-            return asset.ref;
+            return { ref: asset.ref, width: asset.width ?? 0, height: asset.height ?? 0 };
           } catch {
             return null;
           }
         })
       );
-      const refs = stored.filter((ref: string | null): ref is string => !!ref);
-      if (refs.length === 0) {
+      const pictures = stored.filter(
+        (picture): picture is { ref: string; width: number; height: number } => !!picture
+      );
+      if (pictures.length === 0) {
         toast({ title: "Those images could not be read", variant: "destructive" });
         return;
       }
+      // Another document went on the canvas while the files were read: another
+      // project, or this one opened again. The drop was for the one before.
+      if (canvasSerialRef.current !== serial) {
+        toast({ title: 'The screenshots were not placed', description: UNSAVED_RESULT_REASONS.opening, variant: 'destructive' });
+        return;
+      }
+      // The document as it is now that the files are read, and as the language
+      // the drop was made in shows it.
+      const artboards = artboardsRef.current;
+      // That language was taken out of the project meanwhile. Projected in a
+      // language it no longer has, the board is the base one, and the drop
+      // replaced the English screenshot.
+      if (language && !getProjectLocales(artboards).some((entry) => entry.code === language)) {
+        toast({
+          title: 'The screenshots were not placed',
+          description: `${localeName(language)} was removed from the project while they were read.`,
+          variant: 'destructive',
+        });
+        return;
+      }
+      const view = projectArtboards(artboards, language);
 
       // Which frames may be written to, in reading order, empty ones first.
       //
@@ -3976,36 +4670,74 @@ export function OpenScreenshotGeneratorLayout() {
       // started from a template has no empty frame at all and this gesture
       // would silently do nothing. A shipped placeholder is a public path
       // ("/data/projects/..."); anything the USER put there is an `asset:<id>`
-      // reference, a data URL or a blob URL. So placeholders are fair game and
-      // the user's own screenshots are never overwritten.
+      // reference, a data URL or a blob URL. So placeholders are fair game, and
+      // the user's own screenshot is replaced only in the frame it was dropped on.
       const isPlaceholder = (src: string | undefined): boolean =>
         !src || src.startsWith('/');
 
-      const targets: string[] = [];
-      const placeholders: string[] = [];
-      for (const board of artboards) {
+      // The frame that was under the pointer, the top one of the layers there
+      // that is a frame still: a caption or a card can lie over the phone, and
+      // a neighbour's frame that carries on across the seam counts as that frame.
+      const deviceIds = new Set<string>();
+      for (const board of view) {
+        for (const element of board.elements) if (element.type === 'device') deviceIds.add(element.id);
+      }
+      const pointedId = target.elementIds.find((id) => deviceIds.has(id)) ?? null;
+
+      // The frame under the pointer takes a picture whatever it shows, the
+      // user's own screenshot included: dropping on a frame is how its
+      // screenshot is replaced. Every other frame is filled only while it is
+      // empty or shows the template's demo screen.
+      let pointed: DeviceFrameElementProps | null = null;
+      const empty: DeviceFrameElementProps[] = [];
+      const placeholders: DeviceFrameElementProps[] = [];
+      for (const board of view) {
         for (const element of board.elements) {
           if (element.type !== 'device') continue;
           const device = element as DeviceFrameElementProps;
-          if (!device.screenshotSrc) targets.push(device.id);
-          else if (isPlaceholder(device.screenshotSrc)) placeholders.push(device.id);
+          if (device.id === pointedId) pointed = device;
+          else if (!isPlaceholder(device.screenshotSrc)) continue;
+          else if (!device.screenshotSrc) empty.push(device);
+          else placeholders.push(device);
         }
       }
-      const fillOrder = [...targets, ...placeholders].slice(0, refs.length);
-      const assignment = new Map(fillOrder.map((id, index) => [id, refs[index]]));
+      const order = [...(pointed ? [pointed] : []), ...empty, ...placeholders];
+      // Each picture takes the first free frame of its own kind: a watch face
+      // takes a watch screenshot only, and every other frame takes the rest.
+      const assignment = new Map<string, (typeof pictures)[number]>();
+      const leftover: string[] = [];
+      for (const picture of pictures) {
+        const frame = order.find(
+          (device) => !assignment.has(device.id) && frameTakesScreenshot(device.deviceType, picture.width, picture.height)
+        );
+        if (frame) assignment.set(frame.id, picture);
+        else leftover.push(picture.ref);
+      }
+      // A frame a later drop has filled in this language keeps that drop's
+      // picture. This one's goes nowhere else: it was meant for that frame.
+      const filledKey = (id: string) => `${language ?? ''}\n${id}`;
+      for (const id of [...assignment.keys()]) {
+        if ((canvasDropFilledRef.current.get(filledKey(id)) ?? 0) > dropNumber) assignment.delete(id);
+      }
       const filled = assignment.size;
 
-      const next = artboards.map((board) => {
+      const nextView = view.map((board) => {
         let changed = false;
         const elements = board.elements.map((element) => {
           if (element.type !== 'device') return element;
           const device = element as DeviceFrameElementProps;
-          const ref = assignment.get(device.id);
-          if (!ref) return element;
+          const picture = assignment.get(device.id);
+          if (!picture) return element;
           changed = true;
           return {
             ...device,
-            screenshotSrc: ref,
+            screenshotSrc: picture.ref,
+            // The new picture's size, as the frame's own upload stores it. The
+            // demo's size left in place told Every device a square picture
+            // was a phone's, and the iPad kept a phone frame. Unknown is
+            // unknown, never the size of what was there before.
+            naturalScreenshotWidth: picture.width > 0 ? picture.width : undefined,
+            naturalScreenshotHeight: picture.height > 0 ? picture.height : undefined,
             screenshotObjectFit: device.screenshotObjectFit ?? 'cover',
             // A predefined device gets the full screen area; only 'custom'
             // takes the 5% inset. Insetting a predefined frame reveals its
@@ -4019,32 +4751,25 @@ export function OpenScreenshotGeneratorLayout() {
         });
         return changed ? { ...board, elements } : board;
       });
+      // Into the document as an edit made in that language (unprojectArtboards
+      // returns the view itself in the base language).
+      const next = [...(filled > 0 ? unprojectArtboards(artboards, language, nextView, { autoDetach }) : artboards)];
 
       // Anything with no frame to go in becomes a plain image element on the
       // board under the pointer, which is what dropping a picture on a canvas
       // usually means.
       //
       // Built into the SAME array rather than through handleAddElementToArtboard,
-      // and this is the part that has to stay that way. That helper commits
-      // through handleCanvasStructuralChange, which rebuilds the whole document
-      // from `artboardsRef.current`, and that ref is only refreshed in the
-      // render body. Nothing re-renders inside this synchronous block, so each
-      // such call would rebuild from the PRE-DROP boards: the frame fills above
-      // would be silently reverted and every leftover but the last discarded.
+      // which commits once per element: a folder of twenty would be twenty
+      // commits and twenty undo entries, each a deep copy of the project.
       // One array, one commit, one undo entry.
-      const leftover = refs.slice(filled);
       let placedImages = 0;
       if (leftover.length > 0) {
-        const targetId =
-          document
-            .elementsFromPoint(point.x, point.y)
-            .map((el) => el.closest('[data-artboard-dom-id]'))
-            .find((el): el is Element => !!el)
-            ?.getAttribute('data-artboard-dom-id') ??
-          activeArtboardId ??
-          next[0]?.id ??
-          null;
-        const boardIndex = next.findIndex((board) => board.id === targetId);
+        // The artboard under the pointer, or, if it was deleted meanwhile, the active one.
+        const boardIndex =
+          [target.artboardId, activeArtboardIdRef.current, next[0]?.id]
+            .map((id) => (id ? next.findIndex((board) => board.id === id) : -1))
+            .find((index) => index >= 0) ?? -1;
         if (boardIndex >= 0) {
           const board = next[boardIndex];
           const stamp = Date.now();
@@ -4073,20 +4798,21 @@ export function OpenScreenshotGeneratorLayout() {
         }
       }
 
-      if (filled > 0 || placedImages > 0) {
-        const total = filled + placedImages;
-        const landed = handleArtboardsUpdate(
-          next,
-          namedChange(
-            total === 1 ? 'Drop in a screenshot' : `Drop in ${total} screenshots`,
-            'add'
-          )
-        );
-        if (!landed) {
-          toastUnsavedResult(filled > 0 ? 'The screenshots were not placed' : 'The images were not added');
-          return;
-        }
+      // Every picture was for a frame a later drop has filled since.
+      if (filled === 0 && placedImages === 0) return;
+      const total = filled + placedImages;
+      const landed = handleArtboardsUpdateRef.current(
+        next,
+        namedChange(
+          total === 1 ? 'Drop in a screenshot' : `Drop in ${total} screenshots`,
+          'add'
+        )
+      );
+      if (!landed) {
+        toastUnsavedResult(filled > 0 ? 'The screenshots were not placed' : 'The images were not added');
+        return;
       }
+      for (const id of assignment.keys()) canvasDropFilledRef.current.set(filledKey(id), dropNumber);
 
       toast({
         title: filled > 0 ? "Screenshots placed" : "Images added",
@@ -4122,13 +4848,14 @@ export function OpenScreenshotGeneratorLayout() {
   }, [activeArtboardId, handleAddElementToArtboard, toast]);
 
   // Get the current size from the first artboard or any active artboard
-  // The canvas size is the screenshots' size. Header and search art has a
-  // fixed size of its own, so with one of those selected the toolbar still
-  // names the screenshots' size, which is what the Canvas Size dialog changes.
+  // The canvas size is the screenshots' size. Header and search art and the
+  // app icon have fixed sizes of their own, so with one of those selected the
+  // toolbar still names the screenshots' size, which is what the Canvas Size
+  // dialog changes.
   const getCurrentArtboardSize = () => {
     if (activeArtboardId) {
       const activeAb = artboards.find(ab => ab.id === activeArtboardId);
-      if (activeAb && !isCreativeBoard(activeAb)) {
+      if (activeAb && isScreenshotBoard(activeAb)) {
         return activeAb.size;
       }
     }
@@ -4154,7 +4881,10 @@ export function OpenScreenshotGeneratorLayout() {
   // already exists, and deleting the last artboard is refused.)
   const handleAddNewArtboardAfter = (currentArtboardId: string | null, options: NewArtboardOptions = {}) => {
     const currentArtboard = artboards.find(ab => ab.id === currentArtboardId);
-    const newSize = currentArtboard ? currentArtboard.size : { ...DEFAULT_CANVAS_SIZE };
+    // A new artboard is a screenshot: after the app icon or header art it
+    // takes the screenshots' size, not that board's own.
+    const sizeFrom = currentArtboard && isScreenshotBoard(currentArtboard) ? currentArtboard : artboards.find(isScreenshotBoard);
+    const newSize = sizeFrom ? { ...sizeFrom.size } : { ...DEFAULT_CANVAS_SIZE };
 
     const newArtboard: ArtboardState = {
       id: `artboard_${Date.now()}`,
@@ -4378,6 +5108,125 @@ export function OpenScreenshotGeneratorLayout() {
     []
   );
 
+  // --- the app icon (src/lib/appIcon/, appIcon/) -------------------------------
+
+  /** Open the icon window on an icon, the project's first, or its starters when it has none. */
+  const openAppIcon = (boardId: string | null = null) => {
+    setAppIconBoardId(boardId ?? projectIconBoard(artboards)?.id ?? null);
+    setIsAppIconOpen(true);
+  };
+  const openAppIconRef = useRef(openAppIcon);
+  openAppIconRef.current = openAppIcon;
+  // What the chip under the icon artboard can do.
+  const appIconActions = useMemo(() => ({ openStudio: (boardId: string) => openAppIconRef.current(boardId) }), []);
+
+  /** A new icon goes to the front of the canvas: one history entry and one save. The window stays open on it. */
+  const handleAddIconBoard = (board: ArtboardState) => {
+    const landed = handleArtboardsUpdate(
+      normalizeLocalization([board, ...artboards]),
+      namedChange('Add app icon', 'artboard', board.name)
+    );
+    if (!landed) return;
+    setAppIconBoardId(board.id);
+    setAppIconLiveHidden(false);
+    setActiveArtboardId(board.id);
+    setSelectedElementIdOnActiveArtboard(null);
+    revealArtboard(board.id);
+  };
+
+  /** A fix from the icon window to the icon artboard itself. */
+  const handleUpdateIconBoard = (boardId: string, patch: Partial<ArtboardState>, label = 'Change app icon') => {
+    const board = artboards.find((ab) => ab.id === boardId);
+    if (!board) return;
+    handleArtboardsUpdate(
+      artboards.map((ab) => (ab.id === boardId ? { ...ab, ...patch } : ab)),
+      namedChange(label, 'artboard', board.name)
+    );
+  };
+
+  /**
+   * The app's name, typed in the icon window, kept on the icon. A burst of
+   * typing is one history entry, the way a text layer's typing is.
+   */
+  const handleRenameIconApp = (boardId: string, name: string) => {
+    const board = artboards.find((ab) => ab.id === boardId);
+    if (!board) return;
+    const { appName: _previous, ...settings } = iconSettings(board);
+    handleArtboardsUpdate(
+      artboards.map((ab) => (ab.id === boardId ? { ...ab, appIcon: name ? { ...settings, appName: name } : settings } : ab)),
+      { label: 'Rename app', icon: 'edit', detail: board.name, mergeKey: `Rename app:${boardId}` }
+    );
+  };
+
+
+  const handleEditIconOnCanvas = (boardId: string, elementId?: string) => {
+    setIsAppIconOpen(false);
+    setAppIconLiveHidden(false);
+    setActiveArtboardId(boardId);
+    setSelectedElementIdOnActiveArtboard(elementId ?? null);
+    revealArtboard(boardId);
+  };
+
+  /**
+   * The icon's three captures off the live canvas, which every icon picture
+   * is drawn from (src/lib/appIcon/raster.ts): the whole icon with nothing
+   * painted behind it, so a see-through part shows; the front layer alone on
+   * transparent; the back layer with the board's ground. The Export dialog's
+   * recipe otherwise (the clone unscaled, editor chrome dropped), in the base
+   * language when the icon has words in the language on screen.
+   */
+  const captureIconLayers = async (boardId: string, scale: number): Promise<IconCaptureUrls | null> => {
+    const board = artboardsRef.current.find((ab) => ab.id === boardId);
+    if (!board || !isIconBoard(board)) return null;
+    const locale = activeLocaleRef.current;
+    const translated = !!locale && Object.keys(board.localized?.[locale] ?? {}).length > 0;
+    return withLocaleOnCanvas(translated ? null : undefined, async () => {
+      const node = document.querySelector(`[data-artboard-dom-id="${boardId}"]`) as HTMLElement | null;
+      if (!node) return null;
+      // Each capture below waits for the icon's own faces, with a limit (see captureArtboardDataUrl).
+      const backIds = new Set(board.elements.filter((el) => el.iconLayer === 'back').map((el) => el.id));
+      const chrome = (el: HTMLElement) => !!(el?.hasAttribute?.('data-export-exclude') || el?.hasAttribute?.('data-interaction-handle'));
+      const layerOf = (el: HTMLElement): 'back' | 'front' | null => {
+        const id = el?.getAttribute?.('data-element-id');
+        return id ? (backIds.has(id) ? 'back' : 'front') : null;
+      };
+      const { backgroundImage } = artboardBackground(board);
+      const common = { width: board.size.width, height: board.size.height, pixelRatio: scale, cacheBust: false };
+      const unscale = { transform: 'scale(1)', transformOrigin: 'top left', width: `${board.size.width}px`, height: `${board.size.height}px` };
+      const visibility = node.style.visibility;
+      node.style.visibility = 'visible';
+      try {
+        const full = await captureNodeToPng(node, { ...common, filter: (n) => !chrome(n as HTMLElement), style: { ...unscale, backgroundImage } });
+        const front = await captureNodeToPng(node, {
+          ...common,
+          filter: (n) => {
+            const el = n as HTMLElement;
+            return !chrome(el) && !el?.hasAttribute?.('data-board-background') && layerOf(el) !== 'back';
+          },
+          style: { ...unscale, backgroundColor: 'transparent', backgroundImage: 'none' },
+        });
+        const back = await captureNodeToPng(node, {
+          ...common,
+          filter: (n) => {
+            const el = n as HTMLElement;
+            return !chrome(el) && layerOf(el) !== 'front';
+          },
+          style: { ...unscale, backgroundImage },
+        });
+        return { full, front, back };
+      } finally {
+        node.style.visibility = visibility;
+      }
+    });
+  };
+  const captureIconLayersRef = useRef(captureIconLayers);
+  captureIconLayersRef.current = captureIconLayers;
+  // Stable, so the icon window measures again only when the icon changes.
+  const captureIconLayersStable = useCallback(
+    (boardId: string, scale: number) => captureIconLayersRef.current(boardId, scale),
+    []
+  );
+
   // A face that was too slow has arrived. Art that went in without it is laid
   // out again, the way Rebuild design does it, now that its type can be
   // measured in the real face. Art someone has changed since is left alone:
@@ -4510,13 +5359,13 @@ export function OpenScreenshotGeneratorLayout() {
   // than errors, so one bad id cannot lose a whole design. The
   // create_project_from_template and apply_template tools both fill through
   // here, so the two cannot drift apart.
-  const fillTemplateSlots = (
+  const fillTemplateSlots = async (
     boards: ArtboardState[],
     fills: {
       texts?: Array<{ elementId: string; content: string }>;
       screenshots?: Array<{ elementId: string; src: string }>;
     }
-  ): string[] => {
+  ): Promise<string[]> => {
     const warnings: string[] = [];
     const findElement = (elementId: string): ArtboardElement | null => {
       for (const ab of boards) {
@@ -4539,8 +5388,18 @@ export function OpenScreenshotGeneratorLayout() {
       if (el.type !== 'device') { warnings.push(`"${elementId}" is a ${el.type} element, not a device frame; skipped.`); continue; }
       el.screenshotSrc = src;
       // Match the device element's own upload handler; screenshotRect is left
-      // alone so the template author's crop survives.
+      // alone so the template author's crop survives. The size is the new
+      // screenshot's, never the sample's it replaces, and none when it cannot
+      // be told.
       el.screenshotObjectFit = el.screenshotObjectFit ?? 'cover';
+      const size = await pictureSize(src);
+      if (size) {
+        el.naturalScreenshotWidth = size.width;
+        el.naturalScreenshotHeight = size.height;
+      } else {
+        delete el.naturalScreenshotWidth;
+        delete el.naturalScreenshotHeight;
+      }
       filled.add(el.id);
     }
 
@@ -4591,7 +5450,7 @@ export function OpenScreenshotGeneratorLayout() {
     const updatedArtboards = calculateArtboardPositions(
       JSON.parse(JSON.stringify(template.projectData)) as ArtboardState[]
     );
-    const warnings = fillTemplateSlots(updatedArtboards, {
+    const warnings = await fillTemplateSlots(updatedArtboards, {
       texts: options?.texts,
       screenshots: options?.screenshots,
     });
@@ -5513,6 +6372,19 @@ export function OpenScreenshotGeneratorLayout() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  /**
+   * Which fonts the pictures just taken went without, as the title of the
+   * toast that says so, or null when every font was there. A capture waits ten
+   * seconds for a font that is not coming and is then taken in the font the
+   * canvas falls back to. It used to say nothing, and the wrong font is easy
+   * to miss in a file until it is on the store.
+   */
+  const fontsLeftOutTitle = (): string | null => {
+    const families = takeFontsLeftOut();
+    if (families.length === 0) return null;
+    return `${families.length <= 2 ? families.join(' and ') : `${families.length} fonts`} did not load`;
+  };
+
   // Capture a list of artboards to PNG downloads by grabbing each board's
   // live DOM node (matched by artboard id). The list must be what the canvas
   // is currently rendering — for generated formats, handleConfirmExport
@@ -5536,16 +6408,12 @@ export function OpenScreenshotGeneratorLayout() {
       return null;
     }
 
-    // toPng does not wait for webfonts. Exporting straight after switching to
-    // a language in another script used to rasterize the fallback face with
-    // no error at all, which is invisible until the store rejects it.
-    if (typeof document !== 'undefined' && document.fonts?.ready) {
-      try {
-        await document.fonts.ready;
-      } catch {
-        // A browser that cannot report font loading just captures what it has.
-      }
-    }
+    // The capture waits for the faces this artboard is set in itself, for ten
+    // seconds at most (resolveFontEmbedCss): exporting straight after
+    // switching to a language in another script used to rasterize the fallback
+    // face with no error at all. `document.fonts.ready` was awaited here as
+    // well, with no limit, and it does not settle while any font file on the
+    // page is stalled: one that never came held the export for as long.
 
     // Use html-to-image to capture the artboard at exact specified dimensions.
     // The unscale goes through the `style` option, which html-to-image applies
@@ -5618,6 +6486,35 @@ export function OpenScreenshotGeneratorLayout() {
       // Cancellation lands between files: a half-written PNG helps nobody, and
       // each capture is short enough that finishing it is barely a wait.
       if (pngExportCancelRef.current) break;
+      // Template pictures can still be downloading (templatePictures.ts). The
+      // capture waits for them anyway; saying so here keeps the dialog from
+      // looking stuck, and Cancel still works while it waits.
+      const artboardNode = document.querySelector(`[data-artboard-dom-id="${artboard.id}"]`);
+      if (artboardNode && pendingTemplatePictures(artboardNode)) {
+        progress?.report({
+          fileIndex: progress.startIndex + index,
+          boardName: artboard.name,
+          formatLabel: progress.formatLabel,
+          localeLabel: progress.localeLabel,
+          phase: 'pictures',
+        });
+        let waiting = true;
+        const stopped = new Promise<null>((resolve) => {
+          const check = () => (!waiting || pngExportCancelRef.current ? resolve(null) : void setTimeout(check, 200));
+          check();
+        });
+        const missing = await Promise.race([waitForArtboardPictures(artboardNode), stopped]);
+        waiting = false;
+        if (pngExportCancelRef.current) break;
+        // Still missing after the wait: say so now. Capturing would only wait
+        // all over again, past any Cancel pressed meanwhile.
+        if (missing?.length) {
+          const error = new MissingPicturesError(missing);
+          console.error("Error exporting artboard:", artboard.name, error);
+          toast({ title: `"${artboard.name}" wasn't exported`, description: error.message, variant: "destructive" });
+          continue;
+        }
+      }
       progress?.report({
         fileIndex: progress.startIndex + index,
         boardName: artboard.name,
@@ -5628,6 +6525,8 @@ export function OpenScreenshotGeneratorLayout() {
       try {
         const imageDataUrl = await captureArtboardDataUrl(artboard);
         if (!imageDataUrl) continue; // board is not mounted, already reported
+        // Cancel pressed while this artboard was being captured: write nothing.
+        if (pngExportCancelRef.current) break;
 
         // Prefix with the canvas position (zero-padded so 10+ boards sort correctly)
         const canvasIndex = order?.indexById[artboard.id] ?? index + 1;
@@ -5679,8 +6578,8 @@ export function OpenScreenshotGeneratorLayout() {
       } catch (error) {
         console.error("Error exporting artboard:", artboard.name, error);
         toast({
-          title: "Export Error",
-          description: `Failed to export artboard "${artboard.name}". See console for details.`,
+          title: `"${artboard.name}" wasn't exported`,
+          description: error instanceof MissingPicturesError ? error.message : 'Try exporting it again.',
           variant: "destructive",
         });
       }
@@ -5712,6 +6611,8 @@ export function OpenScreenshotGeneratorLayout() {
     // Both exports rasterize the live canvas, so a timeline left running would
     // bake a mid-animation frame into the output.
     stopPlayback();
+    // Whatever older captures went without is not this export's to report.
+    takeFontsLeftOut();
 
     const original = artboardsRef.current;
 
@@ -5732,17 +6633,25 @@ export function OpenScreenshotGeneratorLayout() {
         ? original.filter((ab) => projectHasVideoContent([ab]) && !isCreativeBoard(ab)).map((ab) => ab.id)
         : []
     );
+    // The app icon is no store screenshot: it has an export of its own (the
+    // icon window, every size for every store), and a 1024 x 1024 PNG in a
+    // screenshot set is a size \`osg verify\` fails. Exported on its own, from
+    // its own artboard, it is the PNG asked for.
+    const iconLeftOut = scopedId ? [] : original.filter(isIconBoard).map((ab) => ab.id);
+    for (const id of iconLeftOut) skippedIds.add(id);
     const scope = (list: ArtboardState[]) =>
       list.filter((ab) => !skippedIds.has(ab.id) && (!scopedId || ab.id === scopedId));
-    // The extra App Store sizes are screenshot sizes. Header and search art has
-    // one size and goes out with the as-is pass only.
-    const scopeForFormat = (list: ArtboardState[]) => scope(list).filter((ab) => !isCreativeBoard(ab));
+    // The extra App Store sizes are screenshot sizes. Header and search art and
+    // the app icon have one size each and go out with the as-is pass only.
+    const scopeForFormat = (list: ArtboardState[]) => scope(list).filter(isScreenshotBoard);
 
     const targets = scope(original);
     if (targets.length === 0) {
       toast({
         title: "Nothing to export",
-        description: skippedIds.size > 0 && (!scopedId || skippedIds.has(scopedId))
+        description: iconLeftOut.length > 0 && iconLeftOut.length === skippedIds.size
+          ? "The app icon is saved on its own. Use App icon in the + menu."
+          : skippedIds.size > 0 && (!scopedId || skippedIds.has(scopedId))
           ? "App Preview artboards export as a video. Select one, then export again."
           : currentArtboardOnly
             ? "Select an artboard on the canvas first."
@@ -5763,7 +6672,7 @@ export function OpenScreenshotGeneratorLayout() {
     // opening a native save dialog per file; cancelling the picker aborts
     // the whole export. Single-file exports keep the per-file save dialog.
     let exportDir: string | null | undefined;
-    const formatTargetCount = targets.filter((ab) => !isCreativeBoard(ab)).length;
+    const formatTargetCount = targets.filter(isScreenshotBoard).length;
     const filesPerLocale = (asIs ? targets.length : 0) + generateFormats.length * formatTargetCount;
     const totalFiles = filesPerLocale * localesToExport.length;
     if (isTauri() && totalFiles > 1) {
@@ -5842,16 +6751,21 @@ export function OpenScreenshotGeneratorLayout() {
     // Closes the mutation door for the whole run. Nothing may write the project
     // while the canvas is showing a converted or re-projected list.
     isExportingRef.current = true;
+    // Each generated size is the design laid out again for it (src/lib/deviceSets/),
+    // worked out once per artboard and size and shared by every language.
+    const plans: PlanCache = new Map();
     try {
       for (const locale of localesToExport) {
         if (pngExportCancelRef.current) break;
         const projected = projectArtboards(original, locale);
+        // Laid out by measuring its text, so the faces it draws in come first.
+        if (generateFormats.length > 0) await facesReady(projected);
         // Rebuilt per language, or the German set would be numbered 13..18
         // instead of 01..06 and every fastlane-style convention expects 1..N.
         // Skipped App Preview boards are left out of the count too, so the
-        // exported screenshots still run 1..N without gaps, and so is header
-        // and search art, which is named for its placement instead.
-        const numbered = projected.filter((ab) => !skippedIds.has(ab.id) && !isCreativeBoard(ab));
+        // exported screenshots still run 1..N without gaps, and so are header
+        // and search art, named for their placement, and the app icon.
+        const numbered = projected.filter((ab) => !skippedIds.has(ab.id) && isScreenshotBoard(ab));
         const order = {
           indexById: Object.fromEntries(numbered.map((ab, i) => [ab.id, i + 1])),
           total: numbered.length,
@@ -5888,7 +6802,7 @@ export function OpenScreenshotGeneratorLayout() {
             localeLabel: localeLabelFor(locale),
             phase: 'preparing',
           });
-          const { artboards: converted } = convertArtboardsToFormat(projected, preset);
+          const converted = boardsOnDevice(original, projected, preset.id, locale, { measure: measureText, cache: plans });
           const repositioned = calculateArtboardPositions(converted);
           setExportCanvasArtboards(repositioned);
           await waitForCanvasToSettle(400);
@@ -5917,8 +6831,25 @@ export function OpenScreenshotGeneratorLayout() {
       pngExportCancelRef.current = false;
 
       // One summary instead of a toast per file. A single-file export names
-      // where it went, which is the useful bit on desktop.
-      if (saved.length === 1 && !cancelled) {
+      // where it went, which is the useful bit on desktop. Only one toast
+      // shows at a time, so a run that went without a font says that and where
+      // its files are in the same one.
+      const missingFonts = saved.length > 0 && !cancelled ? fontsLeftOutTitle() : null;
+      if (missingFonts) {
+        const where =
+          saved.length === 1
+            ? saved[0].path
+              ? `Saved to ${saved[0].path}`
+              : `"${saved[0].filename}" has been downloaded`
+            : exportDir
+              ? `${saved.length} of ${totalFiles} images saved to ${exportDir}`
+              : `${saved.length} of ${totalFiles} images downloaded`;
+        toast({
+          title: missingFonts,
+          description: `${where}, with the text in a different font. Check your connection, then export again.`,
+          variant: 'destructive',
+        });
+      } else if (saved.length === 1 && !cancelled) {
         toast({
           title: "Artboard Exported",
           description: saved[0].path
@@ -6003,10 +6934,21 @@ export function OpenScreenshotGeneratorLayout() {
     const capturePass = async (list: ArtboardState[]) => {
       window.dispatchEvent(new CustomEvent('artboard:export', { detail: { phase: 'begin' } }));
       await new Promise((resolve) => setTimeout(resolve, 100));
+      // Whatever older captures went without is not this upload's to report.
+      takeFontsLeftOut();
       try {
         return await buildImages(list);
       } finally {
         window.dispatchEvent(new CustomEvent('artboard:export', { detail: { phase: 'end' } }));
+        // Said before the images reach the store, where the wrong font stays.
+        const missingFonts = fontsLeftOutTitle();
+        if (missingFonts) {
+          toast({
+            title: missingFonts,
+            description: 'The text in these images is in a different font. Check your connection, then upload again.',
+            variant: 'destructive',
+          });
+        }
       }
     };
 
@@ -6021,8 +6963,9 @@ export function OpenScreenshotGeneratorLayout() {
 
     isExportingRef.current = true;
     try {
+      if (preset) await facesReady(projected);
       const list = preset
-        ? calculateArtboardPositions(convertArtboardsToFormat(projected, preset).artboards)
+        ? calculateArtboardPositions(boardsOnDevice(original, projected, preset.id, stamp, { measure: measureText }))
         : calculateArtboardPositions(projected);
       setExportCanvasArtboards(list);
       await waitForCanvasToSettle(400);
@@ -6088,8 +7031,9 @@ export function OpenScreenshotGeneratorLayout() {
       ? DEVICE_FORMAT_PRESETS.find((entry) => entry.id === options.formatId)
       : undefined;
     const projected = projectArtboards(original, stamp);
+    if (preset) await facesReady(projected);
     const list = preset
-      ? calculateArtboardPositions(convertArtboardsToFormat(projected, preset).artboards)
+      ? calculateArtboardPositions(boardsOnDevice(original, projected, preset.id, stamp, { measure: measureText }))
       : calculateArtboardPositions(projected);
     const chosen = list.filter((artboard) => artboardIds.includes(artboard.id));
     if (chosen.length === 0) return { videos: [], warnings: [] };
@@ -6725,9 +7669,15 @@ export function OpenScreenshotGeneratorLayout() {
   );
   beforeWindowCloseRef.current = () => {
     projectTabs.flushSession();
-    // And the agent chat, whose own pagehide flush never runs when a desktop
-    // window closes.
-    return claudeAgent.flush();
+    // And the agent chat and the Website view's site, whose own pagehide
+    // flushes never run when a desktop window closes.
+    return Promise.all([
+      claudeAgent.flush(),
+      flushWebsiteSaves(),
+      cutoutFlushRef.current?.().then((saved) => {
+        if (!saved) throw new Error("Your change wasn't saved");
+      }),
+    ]);
   };
 
   // The session keeps the active tab's view, read as it is written
@@ -7819,6 +8769,18 @@ export function OpenScreenshotGeneratorLayout() {
     const handleKeyDown = (e: KeyboardEvent) => {
       // Preview mode has its own keyboard handling
       if (isPreviewOpen) return;
+      // Another view (Growth) is in front of the editor: Delete or Cmd+Z there
+      // must not change the canvas nobody can see. Backspace on anything but
+      // a text field still loses its default, as below: WebKit can take it as
+      // "go back a page", which reloads the editor.
+      if (activityRef.current !== 'editor') {
+        const typing =
+          e.target instanceof HTMLInputElement ||
+          e.target instanceof HTMLTextAreaElement ||
+          (e.target instanceof HTMLElement && e.target.isContentEditable);
+        if (e.key === 'Backspace' && !typing) e.preventDefault();
+        return;
+      }
       // The start dialog owns the keyboard while it is up. Read through a ref so
       // neither of these effects gains a dependency and re-subscribes. Without
       // this the editor shortcuts fire underneath the dialog: Cmd+V is
@@ -7828,17 +8790,26 @@ export function OpenScreenshotGeneratorLayout() {
       if (isTemplateSelectorOpenRef.current) return;
       // Skip if we're typing in an input, textarea, etc.
       if (
-        e.target instanceof HTMLInputElement || 
+        e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
         (e.target instanceof HTMLElement && e.target.isContentEditable)
       ) {
         return;
       }
+      // Any other dialog in front owns the keyboard as well. Undo, Delete and
+      // Paste pressed under one changed a canvas nobody could see, and Cmd+C
+      // copied layers instead of the words selected in the dialog. Backspace
+      // still loses its default, as it does in the Agent panel below.
+      if (isDialogInFront()) {
+        if (e.key === 'Backspace') e.preventDefault();
+        return;
+      }
       // Undo and redo still reach the canvas from the Agent panel, since taking
-      // back what the agent just did is the obvious thing to want there. Every
-      // other shortcut acts on the canvas selection and stays out of the chat.
+      // back what the agent just did is the obvious thing to want there, and
+      // from a popover, menu or list beside the canvas. Every other shortcut
+      // acts on the canvas selection and stays out of them.
       const isUndoRedo = (e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'z' || e.key.toLowerCase() === 'y');
-      if (isInAgentPanel(e.target) && !isUndoRedo) {
+      if ((isInAgentPanel(e.target) || isInOverlay(e.target)) && !isUndoRedo) {
         // Backspace still loses its default, as it does for the canvas below:
         // WebKit can take it as "go back a page", which reloads the editor.
         if (e.key === 'Backspace') e.preventDefault();
@@ -7909,8 +8880,9 @@ export function OpenScreenshotGeneratorLayout() {
           e.preventDefault();
           const board = artboardsRef.current.find((ab) => ab.id === activeArtboardId);
           // A sound is never on the canvas, so Select all leaves it out rather
-          // than handing back a selection that cannot be aligned or moved.
-          if (board) setSelectedElementIds(board.elements.filter(hasCanvasBox).map((el) => el.id));
+          // than handing back a selection that cannot be aligned or moved. A
+          // hidden layer is left out for the same reason: nothing of it shows.
+          if (board) setSelectedElementIds(board.elements.filter((el) => hasCanvasBox(el) && !el.hidden).map((el) => el.id));
         }
         return;
       }
@@ -8005,6 +8977,8 @@ export function OpenScreenshotGeneratorLayout() {
       if (e.code !== 'Space') return;
       // Preview mode has its own keyboard handling
       if (isPreviewOpen) return;
+      // Space presses a button in Growth; it pans only the editor's canvas.
+      if (activityRef.current !== 'editor') return;
       const target = e.target;
       // Skip if we're typing in an input, textarea, etc.
       if (
@@ -8023,6 +8997,9 @@ export function OpenScreenshotGeneratorLayout() {
       ) {
         return;
       }
+      // Focus can be on the page behind a dialog too, after a press on the
+      // backdrop of one that does not close that way.
+      if (isDialogInFront()) return;
       // Space scrolls the canvas down and re-fires a focused button, and it has
       // to be blocked on the auto-repeats too: holding the key streams keydowns
       // and every one of them that gets through pages the canvas to the bottom.
@@ -8212,19 +9189,19 @@ export function OpenScreenshotGeneratorLayout() {
       return;
     }
     
-    // Header and search art keeps Apple's size: it is the same whatever size
-    // the screenshots are.
-    const keptCreative = artboards.filter(isCreativeBoard).length;
-    if (keptCreative === artboards.length) {
+    // Header and search art keeps Apple's size, and the app icon its own: both
+    // are the same whatever size the screenshots are.
+    const keptAtSize = artboards.filter((artboard) => !isScreenshotBoard(artboard)).length;
+    if (keptAtSize === artboards.length) {
       toast({
-        title: "Header and search art keeps Apple's size",
+        title: artboards.some(isCreativeBoard) ? "Header and search art keeps Apple's size" : 'The app icon keeps its size',
         description: 'Select a screenshot artboard to change the canvas size.',
       });
       return;
     }
 
     // Update all artboards with the new size
-    const updatedArtboards = artboards.map(artboard => isCreativeBoard(artboard) ? artboard : ({
+    const updatedArtboards = artboards.map(artboard => !isScreenshotBoard(artboard) ? artboard : ({
       ...artboard,
       size: {
         width,
@@ -8244,7 +9221,8 @@ export function OpenScreenshotGeneratorLayout() {
       description: (scaleContent
         ? `All artboards resized to ${width} × ${height} pixels with content scaled to fit.`
         : `All artboards resized to ${width} × ${height} pixels`) +
-        (keptCreative > 0 ? ' Header and search art keeps its App Store size.' : '')
+        (artboards.some(isCreativeBoard) ? ' Header and search art keeps its App Store size.' : '') +
+        (artboards.some(isIconBoard) ? ' The app icon keeps its size.' : '')
     });
   };
 
@@ -8259,6 +9237,59 @@ export function OpenScreenshotGeneratorLayout() {
     if (languages.size !== 1) return undefined;
     return Array.from(languages)[0];
   }, [artboards]);
+
+  /**
+   * The Translate dialog's run through an AI of the user's own, for a project
+   * with no languages, where it writes over the text itself. The model works
+   * out the source language, so our server is not asked to detect it either.
+   * Null when the user has no AI of their own set up, and the caller asks the
+   * app's free translator instead.
+   */
+  const translateInPlaceWithOwnAi = async (
+    texts: string[],
+    targetLanguage: string,
+    sourceLanguage: string
+  ): Promise<(TranslateTextsResult & { aborted: boolean }) | null> => {
+    const engines = (await resolveEngines()).filter(isOwnEngine);
+    if (engines.length === 0) return null;
+    // The progress readout, with its Cancel, takes over from the dialog.
+    setIsTranslateDialogOpen(false);
+    const controller = new AbortController();
+    translateAbortRef.current = controller;
+    setIsCancellingTranslate(false);
+    const targetName = getLanguageName(targetLanguage);
+    setTranslateProgress({
+      localeLabel: targetName,
+      done: 0,
+      total: 0,
+      localesDone: 0,
+      localeCount: 1,
+      phase: 'starting',
+      engineLabel: engineLabel(engines[0]),
+    });
+    try {
+      const result = await translateTextsWith(
+        texts,
+        { model: `${targetName} (${targetLanguage})`, machine: targetLanguage },
+        sourceLanguage !== AUTO_DETECT
+          ? { model: `${getLanguageName(sourceLanguage)} (${sourceLanguage})`, machine: sourceLanguage }
+          : undefined,
+        {
+          engines,
+          signal: controller.signal,
+          onProgress: (done, total, engine) =>
+            setTranslateProgress((prev) =>
+              prev ? { ...prev, done, total, phase: 'translating', engineLabel: engineLabel(engine) } : prev
+            ),
+        }
+      );
+      return { ...result, aborted: controller.signal.aborted };
+    } finally {
+      translateAbortRef.current = null;
+      setTranslateProgress(null);
+      setIsCancellingTranslate(false);
+    }
+  };
 
   const handleTranslateProject = async (
     targetLanguage: string,
@@ -8286,6 +9317,41 @@ export function OpenScreenshotGeneratorLayout() {
       return;
     }
 
+    const textElements = inPlaceTexts(artboardsToUpdate, modifiedIds);
+    const own = await translateInPlaceWithOwnAi(
+      textElements.map((el) => el.content),
+      targetLanguage,
+      sourceLanguage
+    );
+    // Our server below is only for a user with no AI of their own.
+    if (own) {
+      // Built on the project as it is now: the run took a while, and text
+      // edited meanwhile keeps the edit.
+      const { artboards: next, written } = writeInPlace(artboardsRef.current, textElements, own.texts, {
+        artboardIds: modifiedIds,
+        language: targetLanguage,
+        fontFamily: targetFont,
+      });
+      if (written > 0) {
+        if (!handleArtboardsUpdate(next, namedChange('Translate', 'translate', `${written} text layers`))) {
+          toastUnsavedResult('The translation was not saved');
+          return;
+        }
+        const missed = textElements.length - written;
+        toast({
+          title: `Translated ${written} text ${written === 1 ? 'element' : 'elements'}`,
+          description: missed > 0 ? `${missed} did not come back${own.error ? `. ${own.error}` : ''}` : undefined,
+        });
+      } else if (!own.aborted) {
+        toast({
+          title: 'The text was not translated',
+          description: own.error ?? 'Try again in a moment.',
+          variant: 'destructive',
+        });
+      }
+      return;
+    }
+
     // Resolve the source once for the whole run rather than per element.
     // Detecting from a single label like "Avg. rating" guesses wrong often, and
     // every artboard in a project is realistically in one language anyway.
@@ -8310,85 +9376,71 @@ export function OpenScreenshotGeneratorLayout() {
       return;
     }
 
-    const newArtboards = [];
+    // One request per text, in order. Each answer is kept against the text it
+    // was asked for, and they all go in at the end the way the path above
+    // does it: onto the project as it is then (writeInPlace), as one step.
+    // The Translate dialog stays up through the run, and the keyboard still
+    // reaches the canvas behind it; written over the document the run began
+    // with, an undo, a deletion or a paste made meanwhile was put back. An
+    // artboard is stamped with the language only when all of its text made
+    // it across, or a half-translated one would poison the next run's source.
+    const translations: Array<string | null> = textElements.map(() => null);
     let successCount = 0;
     let failCount = 0;
     let rateLimitHit = false;
 
-    for (const ab of artboards) {
-      if (!modifiedIds.has(ab.id)) {
-        newArtboards.push(ab);
-        continue;
-      }
-
-      const updatedElements = [];
-      // Only stamp the artboard's language when every one of its text elements
-      // made it across, otherwise a half-translated artboard would lie about
-      // what language it is in and poison the next run's source.
-      let fullyTranslated = true;
-      for (const el of ab.elements) {
-        if (rateLimitHit) {
-          updatedElements.push(el);
-          fullyTranslated = false;
-          continue;
+    for (const [index, item] of textElements.entries()) {
+      if (rateLimitHit) break;
+      try {
+        const result = await translateText(item.content, targetLanguage, effectiveSource);
+        translations[index] = result.text;
+        successCount++;
+        // With source 'auto' the server tells us what it saw; reuse it for
+        // the remaining elements so one detection covers the whole run.
+        if (effectiveSource === AUTO_DETECT && result.detectedLanguage) {
+          effectiveSource = result.detectedLanguage;
         }
-
-        if (el.type === 'text') {
-          try {
-            const result = await translateText(el.content, targetLanguage, effectiveSource);
-            updatedElements.push({ 
-              ...el, 
-              content: result.text,
-              ...(targetFont ? { fontFamily: targetFont } : {})
-            });
-            successCount++;
-            // With source 'auto' the server tells us what it saw; reuse it for
-            // the remaining elements so one detection covers the whole run.
-            if (effectiveSource === AUTO_DETECT && result.detectedLanguage) {
-              effectiveSource = result.detectedLanguage;
-            }
-          } catch (e: any) {
-            console.error("Failed to translate element", el.id, e);
-            updatedElements.push(el);
-            fullyTranslated = false;
-            if (e.status === 429) {
-              rateLimitHit = true;
-            } else {
-              failCount++;
-            }
-          }
+      } catch (e: any) {
+        console.error("Failed to translate element", item.elementId, e);
+        if (e.status === 429) {
+          rateLimitHit = true;
         } else {
-          updatedElements.push(el);
+          failCount++;
         }
       }
-      newArtboards.push({
-        ...ab,
-        elements: updatedElements,
-        language: fullyTranslated ? targetLanguage : undefined,
-      });
     }
+    const { artboards: next, written } = writeInPlace(artboardsRef.current, textElements, translations, {
+      artboardIds: modifiedIds,
+      language: targetLanguage,
+      fontFamily: targetFont,
+    });
+    const changedMeanwhile = successCount - written;
+    const leftAlone = changedMeanwhile > 0 ? ` ${changedMeanwhile} changed during the translation and kept that change.` : '';
 
     if (rateLimitHit) {
-      if (
-        successCount > 0 &&
-        !handleArtboardsUpdate(newArtboards, namedChange('Translate', 'translate', `${successCount} text layers`))
-      ) {
+      if (written > 0 && !handleArtboardsUpdate(next, namedChange('Translate', 'translate', `${written} text layers`))) {
         toastUnsavedResult('The translation was not saved');
         return;
       }
       toast({
         title: "Rate limit exceeded",
-        description: `Successfully translated ${successCount} element(s) before hitting the rate limit. Please wait a minute before trying again.`,
+        description: `Translated ${written} element(s) before hitting the rate limit. Please wait a minute before trying again.${leftAlone}`,
         variant: "destructive"
       });
-    } else if (successCount > 0) {
-      if (!handleArtboardsUpdate(newArtboards, namedChange('Translate', 'translate', `${successCount} text layers`))) {
+    } else if (written > 0) {
+      if (!handleArtboardsUpdate(next, namedChange('Translate', 'translate', `${written} text layers`))) {
         toastUnsavedResult('The translation was not saved');
         return;
       }
       toast({
         title: "Translation complete",
-        description: `Successfully translated ${successCount} text element(s).${failCount > 0 ? ` Failed to translate ${failCount} element(s).` : ''}`
+        description: `Translated ${written} text element(s).${failCount > 0 ? ` Failed to translate ${failCount} element(s).` : ''}${leftAlone}`
+      });
+    } else if (successCount > 0) {
+      toast({
+        title: 'The text was not translated',
+        description: 'It changed during the translation, so it was left as it is.',
+        variant: 'destructive',
       });
     } else if (failCount > 0) {
       toast({
@@ -8407,7 +9459,7 @@ export function OpenScreenshotGeneratorLayout() {
   // Artboard whose text the element-scoped dialog is about to translate, so
   // the source picker can seed from that board rather than the whole project.
   const translateElementArtboard = translateElementId
-    ? artboards.find((ab) => ab.elements.some((el) => el.id === translateElementId))
+    ? artboardHoldingElement(artboards, translateElementId)
     : undefined;
 
   const handleTranslateElement = async (
@@ -8416,7 +9468,7 @@ export function OpenScreenshotGeneratorLayout() {
     sourceLanguage: string = AUTO_DETECT,
     targetFont?: string
   ) => {
-    const owner = artboards.find((ab) => ab.elements.some((el) => el.id === elementId));
+    const owner = artboardHoldingElement(artboards, elementId);
     const element = owner?.elements.find((el) => el.id === elementId);
 
     if (!owner || !element || element.type !== 'text' || !element.content?.trim()) {
@@ -8427,37 +9479,56 @@ export function OpenScreenshotGeneratorLayout() {
       return;
     }
 
-    let effectiveSource = sourceLanguage || AUTO_DETECT;
-    if (effectiveSource === AUTO_DETECT) {
-      const detected = await detectLanguage(element.content.slice(0, 1000));
-      if (detected) {
-        effectiveSource = detected.language;
+    let translated: string | null = null;
+    // Our server below is only for a user with no AI of their own.
+    const own = await translateInPlaceWithOwnAi([element.content], targetLanguage, sourceLanguage);
+    if (own) {
+      translated = own.texts[0] ?? null;
+      if (!translated) {
+        if (!own.aborted) {
+          toast({
+            title: 'The text was not translated',
+            description: own.error ?? 'Try again in a moment.',
+            variant: 'destructive',
+          });
+        }
+        return;
       }
     }
 
-    if (effectiveSource !== AUTO_DETECT && effectiveSource === targetLanguage) {
-      toast({
-        title: "Nothing to translate",
-        description: `The text is already in ${getLanguageName(targetLanguage)}.`
-      });
-      return;
-    }
+    if (translated === null) {
+      let effectiveSource = sourceLanguage || AUTO_DETECT;
+      if (effectiveSource === AUTO_DETECT) {
+        const detected = await detectLanguage(element.content.slice(0, 1000));
+        if (detected) {
+          effectiveSource = detected.language;
+        }
+      }
 
-    let translated: string;
-    try {
-      const result = await translateText(element.content, targetLanguage, effectiveSource);
-      translated = result.text;
-    } catch (e: any) {
-      console.error("Failed to translate element", elementId, e);
-      toast({
-        title: e?.status === 429 ? "Rate limit exceeded" : "Translation failed",
-        description: e?.status === 429
-          ? "Please wait a minute before trying again."
-          : "Failed to translate this text element. Please try again later.",
-        variant: "destructive"
-      });
-      return;
+      if (effectiveSource !== AUTO_DETECT && effectiveSource === targetLanguage) {
+        toast({
+          title: "Nothing to translate",
+          description: `The text is already in ${getLanguageName(targetLanguage)}.`
+        });
+        return;
+      }
+
+      try {
+        const result = await translateText(element.content, targetLanguage, effectiveSource);
+        translated = result.text;
+      } catch (e: any) {
+        console.error("Failed to translate element", elementId, e);
+        toast({
+          title: e?.status === 429 ? "Rate limit exceeded" : "Translation failed",
+          description: e?.status === 429
+            ? "Please wait a minute before trying again."
+            : "Failed to translate this text element. Please try again later.",
+          variant: "destructive"
+        });
+        return;
+      }
     }
+    const content = translated;
 
     // The artboard's language stamp describes all of its text. It only stays
     // true if this was the board's one and only text element; otherwise the
@@ -8466,15 +9537,27 @@ export function OpenScreenshotGeneratorLayout() {
       (el) => el.type === 'text' && el.id !== elementId
     );
 
+    // The project as it is now, since the translation took a while, and only
+    // over the text that was sent: an edit or a deletion made meanwhile, by
+    // a key pressed behind the dialog or by a collaborator, keeps the change.
+    const sentTo = artboardsRef.current.find((ab) => ab.id === owner.id)?.elements.find((el) => el.id === elementId);
+    if (!sentTo || sentTo.type !== 'text' || sentTo.content !== element.content) {
+      toast({
+        title: 'The text was not translated',
+        description: 'It changed during the translation, so it was left as it is.',
+        variant: 'destructive',
+      });
+      return;
+    }
     const landed = handleArtboardsUpdate(
-      artboards.map((ab) =>
+      artboardsRef.current.map((ab) =>
         ab.id !== owner.id
           ? ab
           : {
               ...ab,
               elements: ab.elements.map((el) =>
                 el.id === elementId
-                  ? { ...el, content: translated, ...(targetFont ? { fontFamily: targetFont } : {}) }
+                  ? { ...el, content, ...(targetFont ? { fontFamily: targetFont } : {}) }
                   : el
               ),
               language: isOnlyTextElement ? targetLanguage : undefined,
@@ -8532,6 +9615,12 @@ export function OpenScreenshotGeneratorLayout() {
   // The layers list and the board-level properties form both show what the
   // active language shows, so they read the projection.
   const activeArtboard = viewArtboards.find(ab => ab.id === activeArtboardId);
+  // The icon in the base document, for the live preview over the canvas: an
+  // icon is the same in every language, so it shows the one that exports.
+  const activeIconBoard = useMemo(() => {
+    const board = artboards.find((ab) => ab.id === activeArtboardId);
+    return board && isIconBoard(board) ? board : null;
+  }, [artboards, activeArtboardId]);
   const activeArtboardElements = activeArtboard ? activeArtboard.elements : [];
   const activeArtboardName = activeArtboard ? activeArtboard.name : undefined;
   // A project can hold App Preview boards next to plain screenshot boards, so
@@ -8709,6 +9798,7 @@ export function OpenScreenshotGeneratorLayout() {
       // for an empty one.
       activeArtboardDetails:
         activeArtboardId && selectedElementIds.length === 0 ? (activeArtboard ?? null) : null,
+      onIconBoard: !!activeArtboard && isIconBoard(activeArtboard),
       activeLocale,
       baseLocale: baseLocaleCode,
       localeOverride: selectedLocaleOverride,
@@ -8729,6 +9819,7 @@ export function OpenScreenshotGeneratorLayout() {
       isExporting: exportCanvasArtboards !== null,
       tabRequest,
       agent: agentView,
+      translationAvailable,
     }),
     [
       activeProjectId,
@@ -8753,17 +9844,177 @@ export function OpenScreenshotGeneratorLayout() {
       exportCanvasArtboards,
       tabRequest,
       agentView,
+      translationAvailable,
     ]
+  );
+
+  // ---- Capture (src/lib/capture) ------------------------------------------
+  // Everything Capture puts into the project commits here, on the base
+  // document through handleArtboardsUpdate, so it is one undo step and the
+  // editor stays the only writer. The ref, because a run commits after many
+  // awaits, when this render's handler is stale.
+  const handleCapturePlaceShots = useCallback(
+    (placements: ShotPlacement[], detail: string): { missed: number } | null => {
+      const { artboards: next, missed } = placeShots(artboardsRef.current, placements);
+      if (missed === placements.length) return { missed };
+      const committed = handleArtboardsUpdateRef.current(next, {
+        label: placements.length === 1 ? 'Capture Screenshot' : 'Capture Screenshots',
+        icon: 'image',
+        detail,
+        mergeKey: null,
+      });
+      return committed ? { missed } : null;
+    },
+    []
+  );
+  // A recording goes into the project it was started in, which may not be the
+  // one open when it stops: then into that project's tab in the background,
+  // and nowhere once the tab is closed. Through a ref, because the recording
+  // stops seconds after the click on Stop, when that render is out of date.
+  const placeClipRef = useRef<(projectId: string | null, placement: ClipPlacement, detail: string) => Promise<ClipOutcome>>(
+    async () => ({ placed: false, reason: 'busy' })
+  );
+  placeClipRef.current = async (projectId, placement, detail) => {
+    const change: HistoryChange = { label: 'Capture Recording', icon: 'image', detail, mergeKey: null };
+    if (projectId === activeProjectIdRef.current) {
+      const { artboards: next, missed } = placeClip(artboardsRef.current, placement);
+      if (missed > 0) return { placed: false, reason: 'missed' };
+      return handleArtboardsUpdateRef.current(next, change) ? { placed: true, projectName: null } : { placed: false, reason: 'busy' };
+    }
+    if (!projectId || !projectTabs.has(projectId)) return { placed: false, reason: 'closed' };
+    let missed = false;
+    const landed = await editProjectAnywhere(projectId, change, (boards) => {
+      const placed = placeClip(boards, placement);
+      if (placed.missed > 0) {
+        missed = true;
+        return null;
+      }
+      return { boards: placed.artboards, result: true };
+    });
+    if (landed) return { placed: true, projectName: projectNameOf(projectId) };
+    return { placed: false, reason: missed ? 'missed' : 'busy' };
+  };
+  const handleCapturePlaceClip = useCallback(
+    (projectId: string | null, placement: ClipPlacement, detail: string) => placeClipRef.current(projectId, placement, detail),
+    []
+  );
+  // How Capture reaches a frame's screen is the same in every language, so it
+  // is written on the base element, never through a language's view.
+  const handleSetCaptureScreen = useCallback((boardId: string, elementId: string, screen: CaptureScreen | undefined) => {
+    const base = artboardsRef.current;
+    let boardName = '';
+    let changed = false;
+    const next = base.map((board) => {
+      if (board.id !== boardId) return board;
+      const elements = board.elements.map((element) => {
+        if (element.id !== elementId || element.type !== 'device') return element;
+        changed = true;
+        boardName = board.name;
+        const { captureScreen: _previous, ...rest } = element;
+        return screen ? { ...rest, captureScreen: screen } : rest;
+      });
+      return { ...board, elements };
+    });
+    if (!changed) return;
+    handleArtboardsUpdateRef.current(next, { label: 'Set Capture Screen', icon: 'device', detail: boardName, mergeKey: null });
+  }, []);
+  // The Properties panel's Screenshot from device button. With a device running, the
+  // screenshot goes straight into the frame in the language on the canvas;
+  // a recording frame, or no device running, opens Capture on the frame.
+  const handleCaptureScreenshot = useCallback(
+    async (elementId: string) => {
+      const target = captureTargets(artboardsRef.current).find((candidate) => candidate.elementId === elementId) ?? null;
+      if (!target) return;
+      const frame = { boardId: target.boardId, elementId, locale: activeLocaleRef.current };
+      if (!isTauri() || target.kind === 'recording') {
+        showCapture(frame);
+        return;
+      }
+      try {
+        const projectId = activeProjectIdRef.current;
+        const device = await deviceForQuickCapture(target);
+        if (!device) {
+          showCapture(frame);
+          return;
+        }
+        const shot = await shootDevice(device, null);
+        // The frame ids of a copied project match, so the check is by project.
+        if (activeProjectIdRef.current !== projectId) {
+          toast({
+            title: 'The screenshot did not go into the frame',
+            description: 'Another project was opened meanwhile. The screenshot is in Capture.',
+          });
+          return;
+        }
+        const result = handleCapturePlaceShots([{ ...frame, ref: shot.ref, width: shot.width, height: shot.height }], device.name);
+        if (!result || result.missed > 0) {
+          toast({
+            title: 'The screenshot did not go into the frame',
+            description: result ? 'The frame was deleted or is hidden in this language. The screenshot is in Capture.' : 'The editor was busy. The screenshot is in Capture.',
+          });
+          return;
+        }
+        toast({
+          title: `Screenshot from ${device.name}`,
+          action: (
+            <ToastAction altText="Open Capture" onClick={() => showCapture(frame)}>
+              Open Capture
+            </ToastAction>
+          ),
+        });
+      } catch (error) {
+        toast({
+          title: 'The screenshot was not taken',
+          description: error instanceof Error ? error.message : 'The device did not answer.',
+        });
+      }
+    },
+    [handleCapturePlaceShots, showCapture, toast]
   );
 
   // Not memoized on purpose: nearly every one of these is recreated per render
   // anyway, so a dependency list here would only be a lie. useDockHost keeps it
   // in a ref, so its identity does not cost anything.
+  // The Properties panel's Remove background: the picture is cut out in place,
+  // keeping its frame, through the same path as the agents' remove_background.
+  const handleRemoveImageBackground = async (elementId: string) => {
+    const api = mcpApiRef.current;
+    if (!api) return;
+    const locale = activeLocaleRef.current;
+    await detectCutout();
+    const status = getCutoutStatus();
+    const working = toast({
+      title: 'Removing the background',
+      description:
+        status.phase === 'ready' || !status.model
+          ? 'This takes a few seconds.'
+          : `The first time takes a little longer: a one-time download (${megabytes(status.model.bytes)}) comes first.`,
+    });
+    try {
+      const result = await api.removeBackground({ elementId, download: true, locale });
+      working.dismiss();
+      toast({
+        title: 'Background removed',
+        description: 'Undo brings the background back. To fix the edges, open Remove background.',
+        action: result.myImageId ? (
+          <ToastAction altText="Fix the edges in Remove background" onClick={() => showCutout(result.myImageId)}>
+            Fix edges
+          </ToastAction>
+        ) : undefined,
+      });
+    } catch (error) {
+      working.dismiss();
+      toast({ title: "The background wasn't removed", description: error instanceof Error ? error.message : 'Try again.' });
+    }
+  };
+
   const dockHandlers: DockHandlers = {
     onUpdateElement: handleUpdateSelectedElement,
     onUpdateElementById: handleUpdateElementById,
     onStudioLive: updateStudioLive,
     onTranslateElement: handleTranslateTextElement,
+    onCaptureScreenshot: (elementId) => void handleCaptureScreenshot(elementId),
+    onRemoveImageBackground: (elementId) => void handleRemoveImageBackground(elementId),
     onUpdateArtboardDetails: handleUpdateArtboardDetails,
     onResetLocaleField: handleResetLocaleField,
     onToggleLocaleDetach: handleToggleLocaleDetach,
@@ -8781,6 +10032,7 @@ export function OpenScreenshotGeneratorLayout() {
     onUpdateSpan: handleUpdateSpan,
     onUngroupById: handleUngroupById,
     onRenameGroup: handleRenameGroup,
+    onSetLayersHidden: handleSetLayersHidden,
     onDropLayer: handleDropLayer,
     onMoveSelectionTo: handleMoveSelectionTo,
     onMoveElementLayer: handleMoveElementLayer,
@@ -8808,12 +10060,6 @@ export function OpenScreenshotGeneratorLayout() {
     },
     onAgentSetCodexModel: (model) => claudeAgent.setCodexModel(model),
     onAgentSetCodexEffort: (effort) => claudeAgent.setCodexEffort(effort),
-    onAgentHide: () => {
-      claudeAgent.hidePanel();
-      if (rightDockTab === 'agent') selectRightDockTab('properties');
-      // A window holding only the Agent tab would be left with nothing in it.
-      if (dockHost.detachedGroups.includes('agent')) void dockHost.reattach('agent');
-    },
     onAgentOpenChat: (chatId) => void openAgentChat(chatId),
     onAgentDeleteChat: (chatId) => void claudeAgent.deleteChat(chatId),
     // A detached window has no opener permission of its own (panels.json), so
@@ -8837,6 +10083,19 @@ export function OpenScreenshotGeneratorLayout() {
     // into joining their bus would take them over (rule 44).
     enabled: !isSecondaryWindow,
   });
+
+  // Whether the chat's CLI is installed and signed in is asked when the Agent
+  // tab shows, not at every launch: the tab is always there, and most
+  // sessions never open it. The store keeps the answer a minute. Codex is
+  // asked only for a Codex chat, since asking starts it.
+  const agentShown =
+    agentEnabled && ((rightDockTab === 'agent' && dockOpen) || dockHost.detachedPanels.includes('agent'));
+  const agentKind = claudeAgentState.chat.agent;
+  useEffect(() => {
+    if (!agentShown) return;
+    void claudeAgent.detect();
+    if (agentKind === 'codex') void claudeAgent.detectCodex();
+  }, [agentShown, agentKind]);
 
   /** Panels still in the dock. The rest are showing in a window of their own. */
   const dockedPanels = DETACHABLE_PANELS.filter(
@@ -8923,6 +10182,7 @@ export function OpenScreenshotGeneratorLayout() {
       size: activeArtboard.size,
       format: format === 'mixed' ? null : format,
       creative: isCreativeBoard(activeArtboard),
+      icon: isIconBoard(activeArtboard),
     };
   }, [activeArtboard]);
 
@@ -9469,7 +10729,6 @@ const generateRandomProjectName = (): string => {
     }
     if (!created) throw new Error('The new project could not be made. Try again.');
 
-    claudeAgent.setPanelEnabled(true);
     revealDockTab('agent');
     if (isMobileViewport) setIsMobileDockOpen(true);
     // Counts only: never a folder's name or path.
@@ -9508,6 +10767,15 @@ const generateRandomProjectName = (): string => {
     }
     return counts;
   }, [availableProjects]);
+  // A template category's tab in the start dialog, with its template count.
+  const categoryTabTrigger = (cat: TemplateCategory) => (
+    <TabsTrigger key={cat.id} value={cat.id} className="gap-1.5">
+      {cat.label}
+      <span className="inline-flex min-w-[1.25rem] items-center justify-center rounded-full border px-1 text-[11px] tabular-nums text-muted-foreground">
+        {isLoadingProjects ? '…' : (templateCounts[cat.id] ?? 0)}
+      </span>
+    </TabsTrigger>
+  );
 
   /**
    * Which project ids exist on this device.
@@ -9710,23 +10978,16 @@ const generateRandomProjectName = (): string => {
             {dialogView === 'templates' && (
             <Tabs value={templateTab} onValueChange={setTemplateTab} className="flex min-h-0 flex-1 flex-col">
               <TabsList className="mx-1 self-start">
-                {/* Community leads the row, and the dialog opens on it: what
-                    somebody else shipped answers "what should mine look like"
-                    better than a grid of empty templates does. */}
+                {/* App Screenshots leads the row and the dialog opens on it.
+                    Community comes second, then the other categories. */}
+                {TEMPLATE_CATEGORIES.slice(0, 1).map(categoryTabTrigger)}
                 {HAS_DISCOVER && (
                   <TabsTrigger value={COMMUNITY_TAB_ID} className="gap-1.5">
                     <CompassIcon className="h-4 w-4 text-primary" />
                     Community
                   </TabsTrigger>
                 )}
-                {TEMPLATE_CATEGORIES.map((cat) => (
-                  <TabsTrigger key={cat.id} value={cat.id} className="gap-1.5">
-                    {cat.label}
-                    <span className="inline-flex min-w-[1.25rem] items-center justify-center rounded-full border px-1 text-[11px] tabular-nums text-muted-foreground">
-                      {isLoadingProjects ? '…' : (templateCounts[cat.id] ?? 0)}
-                    </span>
-                  </TabsTrigger>
-                ))}
+                {TEMPLATE_CATEGORIES.slice(1).map(categoryTabTrigger)}
               </TabsList>
 
               {HAS_DISCOVER && (
@@ -10035,8 +11296,8 @@ const generateRandomProjectName = (): string => {
   // The Rust transport bridges each MCP request here; this object is the tool
   // implementation. Rebuilt every render so the bridge (which reads it per
   // request via the ref) always closes over the latest state and handlers.
-  const resolveBoardId = (artboardId?: string) =>
-    artboardId || activeArtboardId || (artboards[0]?.id ?? null);
+  const resolveBoardId = (artboardId?: string, boards: ArtboardState[] = artboards) =>
+    artboardId || activeArtboardId || (boards[0]?.id ?? null);
 
   // Summarise artboards that are not (yet) in React state — a project the tools
   // just created or opened, whose setArtboards has not re-rendered us. Those
@@ -10083,14 +11344,12 @@ const generateRandomProjectName = (): string => {
   };
 
   /**
-   * The MCP translate path: run the engine over one or more languages against a
-   * single snapshot and hand the boards back UNCOMMITTED, so the caller decides
-   * whether this was the whole tool (translate_locales) or one step of a bigger
-   * one (add_locales drafting the languages it just added).
-   *
-   * Sequential, not Promise.all, because the engines share one rate-limit
-   * budget, and each language is fed the previous one's output so a single
-   * commit at the end carries all of them and one undo takes all of them back.
+   * The MCP translate path: run the engines over one or more languages against
+   * a single snapshot and hand the drafts back UNCOMMITTED, so the caller saves
+   * them (commitTranslationWrites) as the whole tool (translate_locales) or as
+   * one step of a bigger one (add_locales drafting the languages it just
+   * added). Every language goes into the same commit, so one undo takes all of
+   * them back. Null when no engine is set up.
    *
    * The progress dialog and the abort ref are the ones the app's own translate
    * buttons use: a run started from outside the app still shows the user what
@@ -10106,81 +11365,75 @@ const generateRandomProjectName = (): string => {
       artboardIds?: string[];
       elementIds?: string[];
     }
-  ): Promise<{ artboards: ArtboardState[]; result: McpTranslateRunResult }> => {
-    const engines = availableEngines();
-    // Not an error here. The tool turns "no engine" into the instruction that
-    // actually helps a model: write the strings yourself and send them back.
-    if (engines.length === 0) {
-      return { artboards: boards, result: { engine: null, runs: [], completion: [] } };
-    }
-    const engine = engines[0];
+  ): Promise<TranslateLocalesResult | null> => {
     const controller = new AbortController();
     translateAbortRef.current = controller;
     setIsCancellingTranslate(false);
-    const runs: McpTranslateRun[] = [];
-    let next = boards;
+    setTranslateProgress({
+      localeLabel: locales.map(localeLabel).join(', '),
+      done: 0,
+      total: 0,
+      localesDone: 0,
+      localeCount: locales.length,
+      phase: 'starting',
+    });
     try {
-      for (const [index, locale] of locales.entries()) {
-        if (controller.signal.aborted) break;
-        setTranslateProgress({
-          localeLabel: localeLabel(locale),
-          done: 0,
-          total: 0,
-          localeIndex: index + 1,
-          localeCount: locales.length,
-          phase: 'starting',
-        });
-        try {
-          const result = await translateIntoLocale(next, locale, {
-            engine,
-            only: options.only,
-            includeManual: options.includeManual,
-            guidance: options.guidance,
-            artboardIds: options.artboardIds,
-            elementIds: options.elementIds,
-            signal: controller.signal,
-            onProgress: (done, total) =>
-              setTranslateProgress((prev) =>
-                prev ? { ...prev, done, total, phase: 'translating' } : prev
-              ),
-          });
-          next = result.artboards;
-          runs.push({
-            locale,
-            translated: result.translated,
-            failed: result.failed,
-            skipped: result.skipped,
-            rateLimited: result.rateLimited,
-          });
-        } catch (error) {
-          // translateIntoLocale throws only for a setup problem, e.g. a
-          // language the machine engine does not cover. One of those must not
-          // cost the caller the other languages, or the languages themselves
-          // when this is running inside add_locales, so it is reported per
-          // language and the loop keeps going.
-          console.error('Could not machine translate into', locale, error);
-          runs.push({
-            locale,
-            translated: 0,
-            failed: 0,
-            skipped: 0,
-            rateLimited: false,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
+      const engines = await resolveEngines();
+      // Not an error here. The tool turns "no engine" into the instruction that
+      // actually helps a model: write the strings yourself and send them back.
+      if (engines.length === 0) return null;
+      const run = await translateIntoLocales(boards, locales, {
+        engines,
+        only: options.only,
+        includeManual: options.includeManual,
+        guidance: options.guidance,
+        artboardIds: options.artboardIds,
+        elementIds: options.elementIds,
+        signal: controller.signal,
+        onProgress: showTranslateProgress,
+      });
+      for (const entry of run.locales) {
+        if (entry.error) console.error('Could not translate into', entry.locale, entry.error);
       }
+      return run;
     } finally {
       translateAbortRef.current = null;
       setTranslateProgress(null);
       setIsCancellingTranslate(false);
     }
+  };
+
+  /**
+   * A run's figures as a design tool reports them, once its strings were saved
+   * (`landing`): each language's `translated` is what went in, `changed` what
+   * was left out because its layer or text changed during the run, and the
+   * completion is read off `boards`, the document saved. With `notSaved`, none
+   * of the run went in and every language says why.
+   */
+  const mcpTranslateResult = (
+    run: TranslateLocalesResult,
+    locales: string[],
+    boards: ArtboardState[],
+    landing: TranslationLanding | null,
+    notSaved?: string
+  ): McpTranslateRunResult => {
+    const count = (writes: LocaleTextWrite[], locale: string) => writes.filter((write) => write.locale === locale).length;
+    const runs: McpTranslateRun[] = run.locales.map((entry) => {
+      const error = notSaved ?? entry.error;
+      return {
+        locale: entry.locale,
+        translated: notSaved || !landing ? 0 : count(landing.landed, entry.locale),
+        changed: notSaved || !landing ? 0 : count(landing.changed, entry.locale),
+        failed: entry.failed,
+        skipped: entry.skipped,
+        rateLimited: entry.rateLimited,
+        ...(error ? { error } : {}),
+      };
+    });
     return {
-      artboards: next,
-      result: {
-        engine,
-        runs,
-        completion: locales.map((locale) => ({ locale, ...localeCompletion(next, locale) })),
-      },
+      engine: run.engine,
+      runs,
+      completion: locales.map((locale) => ({ locale, ...localeCompletion(boards, locale) })),
     };
   };
 
@@ -10249,6 +11502,70 @@ const generateRandomProjectName = (): string => {
       handleSelectLocale(previous);
     }
   };
+
+  // The Website view's screenshots: each artboard in one language, at most
+  // `maxWidth` wide, with the Export dialog's capture recipe. The Website view
+  // is in front while this runs, so the editor is `invisible`, and html-to-
+  // image copies every computed style, that one too: a board captured as it
+  // is comes out blank. Each board is made visible for its own capture; it
+  // sits under the view in front, so nothing of it shows.
+  const captureBoardsForWebsite = async (request: WebsiteCaptureRequest): Promise<CapturedBoard[]> => {
+    if (activeProjectIdRef.current !== request.projectId) {
+      throw new Error('Another project is open now. Open the project again to take its screenshots');
+    }
+    return withLocaleOnCanvas(request.locale, async () => {
+      // Each capture below waits for its artboard's faces, with a limit (see captureArtboardDataUrl).
+      const out: CapturedBoard[] = [];
+      for (const id of request.boardIds) {
+        const board = artboards.find((ab) => ab.id === id);
+        const node = document.querySelector(`[data-artboard-dom-id="${id}"]`) as HTMLElement | null;
+        if (!board || !node) continue;
+        const scale = Math.min(1, request.maxWidth / Math.max(1, board.size.width));
+        const visibility = node.style.visibility;
+        node.style.visibility = 'visible';
+        try {
+          const { backgroundColor, backgroundImage } = artboardBackground(board);
+          const dataUrl = await captureNodeToPng(node, {
+            width: board.size.width,
+            height: board.size.height,
+            backgroundColor,
+            pixelRatio: scale,
+            // A cache-busted blob: URL is an unregistered one (see captureArtboardDataUrl).
+            cacheBust: false,
+            filter: (n) => {
+              const el = n as HTMLElement;
+              return !(el?.hasAttribute?.('data-export-exclude') || el?.hasAttribute?.('data-interaction-handle'));
+            },
+            style: {
+              transform: 'scale(1)',
+              transformOrigin: 'top left',
+              width: `${board.size.width}px`,
+              height: `${board.size.height}px`,
+              backgroundImage,
+            },
+          });
+          out.push({ boardId: id, dataUrl, width: Math.round(board.size.width * scale), height: Math.round(board.size.height * scale) });
+        } finally {
+          node.style.visibility = visibility;
+        }
+      }
+      return out;
+    });
+  };
+  const captureBoardsForWebsiteRef = useRef(captureBoardsForWebsite);
+  captureBoardsForWebsiteRef.current = captureBoardsForWebsite;
+  // Stable, so the Website view does not start its screenshot work again on every render.
+  const captureForWebsite = useCallback((request: WebsiteCaptureRequest) => captureBoardsForWebsiteRef.current(request), []);
+  const websiteBackToEditor = useCallback(() => setActivity('editor'), []);
+  // What Store compliance reads of the open project: its checklist is kept by the
+  // project's id, and Ask AI's check reads the text of every language.
+  const readProjectForCompliance = useCallback(
+    () => ({ id: activeProjectIdRef.current, name: projectNameRef.current, artboards: artboardsRef.current }),
+    []
+  );
+  const websiteProject = useMemo(() => ({ id: activeProjectId, name: currentProjectName, artboards }), [activeProjectId, currentProjectName, artboards]);
+  // SEO's "Set up with Ask AI" for Google: Growth's assistant, on its SEO job.
+  const setUpGoogleForSeo = useCallback(() => showGrowth('ask', { setupGoal: 'seo' }), [showGrowth]);
 
   // Render one artboard for the MCP export tools. Same capture recipe as the
   // Export dialog (unscale the node, drop editor chrome, restore afterwards),
@@ -10348,6 +11665,25 @@ const generateRandomProjectName = (): string => {
   ): void => {
     if (!commit(next, change)) throw toolCommitRefused();
   };
+
+  /**
+   * The document for a tool that writes after a wait of its own: add_element,
+   * add_elements, update_element and set_locale_override read the size of a
+   * new screenshot or recording before they write. The serial runner hands a
+   * call the api of the render it begins in, so this render's canvas is the one
+   * the call began on. While the canvas still holds it, the newest document is
+   * that project's, and building on it keeps an edit made during the wait.
+   * Built on this render's `artboards`, the commit put every board back the way
+   * it was and the edit was gone. Another document on the canvas stops the
+   * call. What is built is committed with commitNewest.
+   */
+  const newestToolDocument = (): ArtboardState[] => {
+    if (!canvasStillHolds(renderedCanvas, canvasSerialRef.current)) throw new Error(TOOL_COMMIT_REFUSALS.opening);
+    return artboardsRef.current;
+  };
+  /** commitForTool through the newest handleArtboardsUpdate, for boards built on newestToolDocument. */
+  const commitNewest = (next: ArtboardState[], change?: HistoryChange): void =>
+    commitForTool(next, change, handleArtboardsUpdateRef.current);
 
   // Every mutating tool below writes the BASE document and commits through
   // commitForTool. None of them may ever be switched to viewArtboards:
@@ -10603,21 +11939,23 @@ const generateRandomProjectName = (): string => {
       const board = artboards.find((ab) => ab.id === boardId);
       return board ? summarizePreviewTimeline(board) : null;
     },
+    // Called once the tool has read the new media's size (newestToolDocument).
     addElement: ({ artboardId, type, subType, props }) => {
-      const boardId = resolveBoardId(artboardId);
-      const board = artboards.find((ab) => ab.id === boardId);
+      const boards = newestToolDocument();
+      const boardId = resolveBoardId(artboardId, boards);
+      const board = boards.find((ab) => ab.id === boardId);
       if (!board) throw new Error('No artboard to add to. Create one first with create_artboard.');
       const element = buildMcpElement(type, subType, props ?? {}, board);
       if (!element) throw new Error(`Could not create a "${type}" element (shapes and devices need a subType).`);
-      commitForTool(
-        artboards.map((ab) => (ab.id === boardId ? { ...ab, elements: [...ab.elements, element] } : ab))
-      );
+      commitNewest(boards.map((ab) => (ab.id === boardId ? { ...ab, elements: [...ab.elements, element] } : ab)));
       setActiveArtboardId(boardId);
       return { id: element.id };
     },
+    // Called once the tool has read every entry's media (newestToolDocument).
     addElements: ({ artboardId, elements }) => {
-      const boardId = resolveBoardId(artboardId);
-      const board = artboards.find((ab) => ab.id === boardId);
+      const boards = newestToolDocument();
+      const boardId = resolveBoardId(artboardId, boards);
+      const board = boards.find((ab) => ab.id === boardId);
       if (!board) throw new Error('No artboard to add to. Create one first with create_artboard.');
       // Build every element before touching state: one bad entry aborts the
       // whole call, so a batch can never leave a half-populated board.
@@ -10630,20 +11968,30 @@ const generateRandomProjectName = (): string => {
         // batch would collide without the index.
         return { ...element, id: `${element.id}_${i}` } as ArtboardElement;
       });
-      commitForTool(
-        artboards.map((ab) => (ab.id === boardId ? { ...ab, elements: [...ab.elements, ...built] } : ab))
-      );
+      commitNewest(boards.map((ab) => (ab.id === boardId ? { ...ab, elements: [...ab.elements, ...built] } : ab)));
       setActiveArtboardId(boardId);
       return { ids: built.map((el) => el.id) };
     },
+    // Called once the tool has read the new media's size (newestToolDocument).
     updateElement: ({ artboardId, elementId, props }) => {
-      const boardId = resolveBoardId(artboardId);
-      const board = artboards.find((ab) => ab.id === boardId);
+      const boards = newestToolDocument();
+      const boardId = resolveBoardId(artboardId, boards);
+      const board = boards.find((ab) => ab.id === boardId);
       if (!board || !board.elements.some((el) => el.id === elementId)) return false;
       const newElements = board.elements.map((el) =>
-        el.id === elementId ? ({ ...el, ...props, id: el.id, type: el.type } as ArtboardElement) : el
+        el.id === elementId
+          ? ({
+              ...el,
+              ...props,
+              // An x, y, width or height the call left out keeps the element's own.
+              position: positionWith(el.position, props.position as Partial<Point> | undefined),
+              size: sizeWith(el.size, props.size as Partial<Size> | undefined),
+              id: el.id,
+              type: el.type,
+            } as ArtboardElement)
+          : el
       );
-      commitForTool(artboards.map((ab) => (ab.id === boardId ? { ...ab, elements: newElements } : ab)));
+      commitNewest(boards.map((ab) => (ab.id === boardId ? { ...ab, elements: newElements } : ab)));
       return true;
     },
     deleteElement: ({ artboardId, elementId }) => {
@@ -10939,7 +12287,10 @@ const generateRandomProjectName = (): string => {
       const token = locale ? `${locale}_` : '';
       return withLocaleOnCanvas(locale, async () => {
         const results: McpExportResult[] = [];
-        for (const board of artboards) {
+        // The app icon is left out, as in the export dialog: a 1024 square
+        // beside the screenshots reads as a wrong-sized screenshot to an
+        // upload script and to `osg verify`. export_png takes it on its own.
+        for (const board of artboards.filter((ab) => !isIconBoard(ab))) {
           results.push(
             await captureArtboardForMcp(board, {
               scale,
@@ -11028,7 +12379,7 @@ const generateRandomProjectName = (): string => {
       const copy = calculateArtboardPositions(
         JSON.parse(JSON.stringify(template.projectData)) as ArtboardState[]
       );
-      const warnings = fillTemplateSlots(copy, { texts, screenshots });
+      const warnings = await fillTemplateSlots(copy, { texts, screenshots });
       let boards = normalizeLocalization(
         ensureUniqueElementIds(await externalizeInlineMedia(migrateVideoDevices(copy)))
       );
@@ -11162,6 +12513,7 @@ const generateRandomProjectName = (): string => {
     // -- Languages ------------------------------------------------------------
 
     listLocales: () => mcpLocaleState(),
+    hasOwnTranslator: async () => (await resolveEngines()).some(isOwnEngine),
     setLocale: async (locale) => {
       const baseLocale = getBaseLocale(artboards);
       const next = !locale || locale === baseLocale ? null : locale;
@@ -11186,29 +12538,52 @@ const generateRandomProjectName = (): string => {
 
     addLocales: async ({ locales, baseLocale, autoFont, autoFit, machineTranslate }) => {
       const added = addProjectLocales(artboards, locales, { autoFont, autoFit, baseLocale });
+      // The languages go in at once, as a step of their own, the way the
+      // language manager adds them. Held back until the drafts came in, they
+      // were committed with the document as it was when the call began, which
+      // put back whatever was undone, deleted or edited during the run.
+      if (added.artboards !== artboards) {
+        commitForTool(
+          added.artboards,
+          namedChange('Add Languages', 'translate', `${added.result.locales.length} languages`)
+        );
+      }
       let boards = added.artboards;
       let translation: McpTranslateRunResult | undefined;
       // Only the languages that were actually added get drafted. Re-running the
       // engine over a language that was already there would spend the whole
-      // rate-limit budget refreshing copy nobody asked about.
+      // rate-limit budget refreshing copy nobody asked about. The drafts are the
+      // second step, saved onto the project as it is when the engine answers.
       if (machineTranslate && added.result.added.length > 0) {
-        const run = await runMcpTranslation(boards, added.result.added, { only: 'empty' });
-        boards = run.artboards;
-        translation = run.result;
+        const serial = canvasSerialRef.current;
+        const run = await runMcpTranslation(artboardsRef.current, added.result.added, { only: 'empty' });
+        if (!run) {
+          translation = { engine: null, runs: [], completion: [] };
+        } else {
+          const landing = commitTranslationWrites(
+            run.writes,
+            serial,
+            namedChange('Translate', 'translate', added.result.added.map((code) => localeName(code)).join(', '))
+          );
+          if (landing.outcome === 'gone' || landing.outcome === 'refused') {
+            const exporting = landing.outcome === 'refused' && commitRefusalRef.current === 'exporting';
+            translation = mcpTranslateResult(
+              run,
+              added.result.added,
+              boards,
+              null,
+              exporting
+                ? 'An export ran while this language was drafted, so its drafts were not saved. The language itself was added. Call translate_locales once the export finishes.'
+                : 'Another project was opened while this language was drafted, so its drafts were not saved. The language itself was added.'
+            );
+          } else {
+            boards = landing.artboards;
+            translation = mcpTranslateResult(run, added.result.added, boards, landing);
+          }
+        }
       }
-      // Built from this render's document, so committed through this render's
-      // handleArtboardsUpdate (commitForTool's default). When another project
-      // went onto the canvas during the run, that turns the commit down and
-      // the call answers with an error. The newest handleArtboardsUpdate would
-      // take these boards as an edit of the project open now.
-      if (boards !== artboards) {
-        commitForTool(
-          boards,
-          namedChange('Add Languages', 'translate', `${added.result.locales.length} languages`)
-        );
-      }
-      // Recounted against the committed boards, so the completion figures
-      // include whatever the draft just wrote.
+      // Recounted against the saved boards, so the completion figures include
+      // whatever the draft just wrote.
       const result = { ...added.result, locales: localeConfigEntries(boards) };
       return translation ? { ...result, translation } : result;
     },
@@ -11249,21 +12624,25 @@ const generateRandomProjectName = (): string => {
       return applied.result;
     },
     translateLocales: async ({ locales, only, includeManual, guidance, artboardIds, elementIds }) => {
-      const run = await runMcpTranslation(artboards, locales, {
+      // Saved onto the project as it is when the engine answers, as one step
+      // (commitTranslationWrites), the way add_locales saves its drafts.
+      const serial = canvasSerialRef.current;
+      const run = await runMcpTranslation(artboardsRef.current, locales, {
         only: only ?? 'empty',
         includeManual,
         guidance,
         artboardIds,
         elementIds,
       });
-      // Committed the way add_locales commits its draft, for the same reason.
-      if (run.artboards !== artboards) {
-        commitForTool(
-          run.artboards,
-          namedChange('Translate', 'translate', locales.map((code) => localeName(code)).join(', '))
-        );
-      }
-      return run.result;
+      if (!run) return { engine: null, runs: [], completion: [] };
+      const landing = commitTranslationWrites(
+        run.writes,
+        serial,
+        namedChange('Translate', 'translate', locales.map((code) => localeName(code)).join(', '))
+      );
+      if (landing.outcome === 'gone') throw new Error(TOOL_COMMIT_REFUSALS.opening);
+      if (landing.outcome === 'refused') throw toolCommitRefused();
+      return mcpTranslateResult(run, locales, landing.artboards, landing);
     },
 
     exportTranslationsCsv: ({ locales }) => {
@@ -11294,14 +12673,22 @@ const generateRandomProjectName = (): string => {
       };
     },
 
+    // Called once the tool has read the new media's size (newestToolDocument).
     setLocaleOverride: (input) => {
-      const applied = applyLocaleOverride(artboards, {
+      const boards = newestToolDocument();
+      // Taken out of the project during that wait. Written anyway, the override
+      // would sit under a language the project no longer has, and come back if
+      // the language were added again.
+      if (!getProjectLocales(boards).some((entry) => entry.code === input.locale)) {
+        throw new Error(`${localeName(input.locale)} was removed from the project while this call ran, so nothing was changed.`);
+      }
+      const applied = applyLocaleOverride(boards, {
         ...input,
         artboardId: input.artboardId ?? undefined,
       });
       if ('error' in applied) throw new Error(applied.error);
-      if (applied.artboards !== artboards) {
-        commitForTool(
+      if (applied.artboards !== boards) {
+        commitNewest(
           applied.artboards,
           namedChange('Detach For Language', 'translate', localeLabel(input.locale))
         );
@@ -11325,6 +12712,93 @@ const generateRandomProjectName = (): string => {
       }
       return applied.result;
     },
+
+    // capture_screenshot calls this once the device has answered, seconds after
+    // its call began, on the api of the render it began in. So it reads the
+    // newest document and commits through the newest handleArtboardsUpdate:
+    // edits made while the app opened and settled stay. Another project
+    // opened meanwhile stops it before anything is written.
+    placeCapturedScreenshot: (input) => {
+      if (activeProjectIdRef.current !== activeProjectId) {
+        throw new Error('Another project was opened while the screenshot was taken, so it went into no frame.');
+      }
+      const newest = artboardsRef.current;
+      const board = input.artboardId
+        ? newest.find((candidate) => candidate.id === input.artboardId)
+        : newest.find((candidate) => candidate.elements.some((element) => element.id === input.elementId));
+      if (!board) throw new Error(input.artboardId ? `No artboard "${input.artboardId}" in this project.` : `No element "${input.elementId}" in this project.`);
+      const element = board.elements.find((candidate) => candidate.id === input.elementId);
+      if (!element) throw new Error(`No element "${input.elementId}" on artboard "${board.name}".`);
+      if (element.type !== 'device') {
+        throw new Error(`"${input.elementId}" is ${element.type === 'video-device' ? 'a video-device, which plays a recording' : `a ${element.type}`}. A screenshot goes into a device element.`);
+      }
+      const locale = !input.locale || input.locale === getBaseLocale(newest) ? null : input.locale;
+      const { artboards: next, missed } = placeShots(newest, [
+        { boardId: board.id, elementId: element.id, locale, ref: input.ref, width: input.width, height: input.height },
+      ]);
+      if (missed > 0) {
+        throw new Error(
+          locale && getProjectLocales(newest).some((entry) => entry.code === locale)
+            ? `"${input.elementId}" is hidden in ${locale}, so it cannot show a screenshot there.`
+            : `This project has no language "${locale}".`
+        );
+      }
+      commitForTool(next, namedChange('Capture Screenshot', 'image', input.detail), handleArtboardsUpdateRef.current);
+      return { artboardId: board.id, elementId: element.id, locale };
+    },
+
+    // remove_background, list_my_images, save_to_my_images, delete_my_image
+    // (src/lib/cutout/mcp.ts). A cut into an element lands seconds after the
+    // call began, so, like placeCapturedScreenshot, it reads the newest
+    // document, commits through the newest handleArtboardsUpdate, and leaves an
+    // element whose picture changed meanwhile alone.
+    removeBackground: (input) => {
+      const projectAtStart = activeProjectIdRef.current;
+      const locale = input.locale && input.locale !== getBaseLocale(artboardsRef.current) ? input.locale : null;
+      const imageDocument = () => {
+        const base = artboardsRef.current;
+        if (locale && !getProjectLocales(base).some((entry) => entry.code === locale)) {
+          throw new Error('The picture\'s language is no longer in this project.');
+        }
+        return { base, view: projectArtboards(base, locale) };
+      };
+      return removeBackgroundForMcp(input, {
+        findImage: (elementId, artboardId) => {
+          const { view: newest } = imageDocument();
+          const board = artboardId
+            ? newest.find((candidate) => candidate.id === artboardId)
+            : newest.find((candidate) => candidate.elements.some((element) => element.id === elementId));
+          if (!board) throw new Error(artboardId ? `No artboard "${artboardId}" in this project.` : `No element "${elementId}" in this project.`);
+          const element = board.elements.find((candidate) => candidate.id === elementId);
+          if (!element) throw new Error(`No element "${elementId}" on artboard "${board.name}".`);
+          if (element.type !== 'image') throw new Error(`"${elementId}" is a ${element.type}. remove_background cuts out an image element's picture.`);
+          const src = (element as ImageElementProps).imageSrc;
+          if (!src) throw new Error(`"${elementId}" has no picture yet.`);
+          return { boardId: board.id, elementId, src, name: element.name };
+        },
+        replaceImage: (target, ref, detail) => {
+          if (activeProjectIdRef.current !== projectAtStart) {
+            throw new Error(`Another project was opened while the picture was cut, so it went into no element. The cut-out is stored as ${ref}.`);
+          }
+          const { base, view: newest } = imageDocument();
+          const board = newest.find((candidate) => candidate.id === target.boardId);
+          const element = board?.elements.find((candidate) => candidate.id === target.elementId);
+          if (!board || !element || element.type !== 'image' || (element as ImageElementProps).imageSrc !== target.src) {
+            throw new Error(`"${target.elementId}" changed while its picture was cut, so it was left alone. The cut-out is stored as ${ref}.`);
+          }
+          const next = newest.map((candidate) =>
+            candidate.id === board.id
+              ? { ...candidate, elements: candidate.elements.map((el) => (el.id === element.id ? ({ ...el, imageSrc: ref } as ArtboardElement) : el)) }
+              : candidate
+          );
+          commitForTool(unprojectArtboards(base, locale, next), namedChange('Remove Background', 'image', detail), handleArtboardsUpdateRef.current);
+          return { artboardId: board.id, elementId: element.id };
+        },
+      });
+    },
+    listMyImages: () => listMyImagesForMcp(),
+    saveToMyImages: (input) => saveToMyImagesForMcp(input),
+    deleteMyImage: (id) => deleteMyImageForMcp(id),
 
     // The Claude Code agent's code folders. Rust reads the picture and checks
     // the path; the store knows whether the process can read a folder now, and
@@ -11372,11 +12846,99 @@ const generateRandomProjectName = (): string => {
     },
   };
 
+  // A picture from Remove background onto the active artboard, the way the
+  // Custom tab's tiles put one there.
+  const handlePlaceLibraryImage = (row: LibraryImageRow) => {
+    const props = placementProps(row);
+    if (!props) return;
+    if (!activeArtboardId) {
+      toast({ title: 'Open a project first', description: 'The picture goes onto the artboard you have selected.' });
+      return;
+    }
+    setActivity('editor');
+    void markLibraryImagePlaced(row.id);
+    handleAddElementToArtboard(activeArtboardId, 'image', undefined, undefined, { ...props, libraryId: customLibraryId(row.id) });
+  };
+
+  // Remove background's "Design with the agent": the picture goes to the
+  // Claude Code or Codex chat, the same way Growth hands it a question.
+  const handleAskAgentAboutPicture = (row: LibraryImageRow) => {
+    const ref = refOf(row);
+    if (!ref) return;
+    setActivity('editor');
+    const { session } = claudeAgentState;
+    revealDockTab('agent');
+    if (isMobileViewport) setIsMobileDockOpen(true);
+    if (session.status === 'working' || session.status === 'starting') {
+      toast({ title: 'The agent is busy', description: 'Wait for it to finish, or stop it in the Agent tab, then ask again.' });
+      return;
+    }
+    track('cutout_ask_agent');
+    void markLibraryImagePlaced(row.id)
+      .then(() => claudeAgent.send({
+        text: `Use my picture "${row.name}" in this design. It is ${ref}, ${row.width} by ${row.height} pixels, with its background already removed. Put it on the artboard where it fits best, as an image element with that imageSrc, then check the result with export_png before you reply.`,
+      }))
+      .catch((error) =>
+        toast({
+          title: "The agent couldn't take the picture",
+          description: error instanceof Error ? error.message : 'Try again in the Agent tab.',
+        })
+      );
+  };
+
   return (
     <>
       {templateSelectorDialog}
+      {/* The activity bar, then the editor, then any other view drawn over
+          it. The editor stays mounted, inert while another view is in
+          front. Phones get no bar: the editor is all a phone can use. */}
+      <div className="flex min-h-svh w-full">
+      <ActivityBar
+        active={activity}
+        onSelect={selectActivity}
+        badges={{ growth: growthMonitor.unseen + rivalWatch.unseen }}
+        actions={
+          HAS_DISCOVER
+            ? [
+                {
+                  id: 'discover',
+                  label: 'Discover',
+                  title: 'Discover, designs the community shared',
+                  icon: <CompassIcon className="h-5 w-5" />,
+                  onClick: () => openDiscover('feed'),
+                },
+              ]
+            : []
+        }
+        bottomActions={[
+          {
+            id: 'account',
+            label: accountSession ? `Account, ${accountSession.account.name}` : 'Account',
+            name: 'Account',
+            icon: accountSession ? (
+              <Avatar className="h-6 w-6">
+                {accountSession.account.avatarUrl && <AvatarImage src={accountSession.account.avatarUrl} alt="" />}
+                <AvatarFallback className="text-[10px]">{accountSession.account.name.slice(0, 1).toUpperCase()}</AvatarFallback>
+              </Avatar>
+            ) : (
+              <UserIcon className="h-5 w-5" />
+            ),
+            onClick: () => openAccountDialog(),
+          },
+          { id: 'settings', label: 'Settings', icon: <SettingsIcon className="h-5 w-5" />, onClick: () => setIsSettingsOpen(true) },
+          { id: 'about', label: 'About', icon: <InfoIcon className="h-5 w-5" />, onClick: () => setIsAboutOpen(true) },
+        ]}
+        className="fixed inset-y-0 left-0 hidden md:flex"
+      />
+      {/* Hidden rather than taken out of the layout: the canvas keeps its size,
+          and nothing of the editor (its toolbar sits above the view's layer)
+          shows through another view. A flex column, so the sidebar wrapper
+          inside shrinks to the window's height as it did as the page's own
+          flex item; as a block it grew to its content, and the canvas lost
+          its scroll area to the page. */}
+      <div ref={editorViewRef} className={cn('flex min-w-0 flex-1 flex-col', BAR_INSET.paddingLeft, activity !== 'editor' && 'invisible')}>
       <SidebarProvider defaultOpen>
-        <Sidebar side="left" collapsible="icon" variant="sidebar" className="border-r">
+        <Sidebar side="left" collapsible="icon" variant="sidebar" className={cn('border-r', BAR_INSET.left)}>
           <SidebarHeader className="border-b">
             <div className="flex items-center gap-3 px-2 py-2.5 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
               <Logo withBackground className="h-10 w-10 shrink-0 group-data-[collapsible=icon]:h-8 group-data-[collapsible=icon]:w-8" />
@@ -11392,8 +12954,10 @@ const generateRandomProjectName = (): string => {
                 Account and Settings: it is a place you go, like the canvas and
                 the palette, rather than a preference you set. The rail keeps
                 only the compass when the sidebar is collapsed to icons. */}
+            {/* On the activity bar from tablet width up; here for phones, which
+                have no bar. The same goes for Account, Settings and About. */}
             {HAS_DISCOVER && (
-            <SidebarGroup className="px-2 pb-0 pt-2 group-data-[collapsible=icon]:px-1">
+            <SidebarGroup className="px-2 pb-0 pt-2 group-data-[collapsible=icon]:px-1 md:hidden">
               <SidebarMenu>
                 <SidebarMenuItem>
                   <SidebarMenuButton
@@ -11414,6 +12978,7 @@ const generateRandomProjectName = (): string => {
                 onDropElement={handlePaletteDropElement}
                 onAddPreviewScene={handlePaletteAddPreviewScene}
                 onAddCreativeLook={handlePaletteAddCreativeLook}
+                onOpenCutout={showCutout}
               />
             </StoreArtSourceContext.Provider>
           </SidebarContent>
@@ -11422,7 +12987,7 @@ const generateRandomProjectName = (): string => {
               <SidebarMenu>
                 {/* Desktop: there only while an update is ready, out, or going in. */}
                 <UpdateSidebarItem />
-                <SidebarMenuItem>
+                <SidebarMenuItem className="md:hidden">
                   <SidebarMenuButton
                     tooltip={accountSession ? `Account, ${accountSession.account.name}` : 'Account'}
                     className="w-full"
@@ -11445,7 +13010,7 @@ const generateRandomProjectName = (): string => {
                     </span>
                   </SidebarMenuButton>
                 </SidebarMenuItem>
-                <SidebarMenuItem>
+                <SidebarMenuItem className="md:hidden">
                   {/* Theme, and the way back into the tips once the startup
                       checkbox is unticked. */}
                   <SidebarMenuButton tooltip="Settings" className="w-full" onClick={() => setIsSettingsOpen(true)}>
@@ -11453,7 +13018,7 @@ const generateRandomProjectName = (): string => {
                     <span className="group-data-[collapsible=icon]:hidden">Settings</span>
                   </SidebarMenuButton>
                 </SidebarMenuItem>
-                <SidebarMenuItem>
+                <SidebarMenuItem className="md:hidden">
                   <SidebarMenuButton tooltip="About" className="w-full" onClick={() => setIsAboutOpen(true)}>
                     <InfoIcon />
                     <span className="group-data-[collapsible=icon]:hidden">About</span>
@@ -11515,7 +13080,7 @@ const generateRandomProjectName = (): string => {
                   }
                 : undefined
             }
-            shortcutsBlocked={isTemplateSelectorOpen || isPreviewOpen}
+            shortcutsBlocked={isTemplateSelectorOpen || isPreviewOpen || activity !== 'editor'}
             desktopShortcuts={isDesktopApp}
           />
           <LoadStatusBar
@@ -11528,6 +13093,7 @@ const generateRandomProjectName = (): string => {
             onDropInScreenshots={() => openStartDialog('quickstart')}
             onMakeGraphics={() => openStartDialog('graphics')}
             onMakeStoreArt={() => openCreativeDialog(false)}
+            onMakeAppIcon={() => openAppIcon(null)}
             onPreview={() => openPreview('single')}
             onPreviewStore={() => openPreview('store')}
             onPreviewCompare={() => openPreview('compare')}
@@ -11593,14 +13159,16 @@ const generateRandomProjectName = (): string => {
             isSavingToAccount={isSavingToAccount}
             onUpdateArtboardSize={handleUpdateArtboardSize}
             initialArtboardSize={getCurrentArtboardSize()}
-            onSelectDeviceFormat={handleSelectDeviceFormat}
+            onSelectDeviceFormat={(preset) => void handleSelectDeviceFormat(preset)}
+            onOpenEveryDevice={() => setIsEveryDeviceOpen(true)}
             activeDeviceFormat={activeDeviceFormat}
             onTranslate={() => {
               setTranslateElementId(null);
               setIsTranslateSingleArtboard(false);
               setIsTranslateDialogOpen(true);
             }}
-            isTranslationEnabled={isTranslationEnabled}
+            // The user's own AI translates in place as well as our server does.
+            isTranslationEnabled={translationAvailable}
             // The BASE document, never viewArtboards: the switcher counts
             // overrides, and a projection has already folded them away.
             artboards={artboards}
@@ -11636,6 +13204,7 @@ const generateRandomProjectName = (): string => {
             {/* Canvas area - takes remaining space */}
             <div ref={canvasContainerRef} className="flex-1 relative overflow-hidden">
               <CreativeBoardActionsContext.Provider value={creativeBoardActions}>
+              <AppIconActionsContext.Provider value={appIconActions}>
               <CanvasArea
                 artboards={viewArtboards}
                 onUpdateArtboards={commitView}
@@ -11644,7 +13213,7 @@ const generateRandomProjectName = (): string => {
                 onAddElementToArtboard={handleAddElementToArtboard}
                 onAddPreviewScene={handleAddPreviewScene}
                 onAddCreativeLook={handleAddCreativeLook}
-                onDropImageFiles={(files, point) => void handleCanvasImageDrop(files, point)}
+                onDropImageFiles={(listing, target) => void handleCanvasImageDrop(listing, target)}
                 activeArtboardId={activeArtboardId}
                 setActiveArtboardId={handleArtboardSelection}
                 selectedElementIdOnActiveArtboard={selectedElementIdOnActiveArtboard}
@@ -11667,6 +13236,7 @@ const generateRandomProjectName = (): string => {
                 activeTool={activeTool}
                 isLoading={loadPhase === 'project' || (!!activeProjectId && artboards.length === 0)}
               />
+              </AppIconActionsContext.Provider>
               </CreativeBoardActionsContext.Provider>
 
               {/* Says what the open is doing, over the canvas rather than in the
@@ -11792,6 +13362,19 @@ const generateRandomProjectName = (): string => {
                   <RedoIcon className="h-[1.1rem] w-[1.1rem]" />
                 </Button>
               </div>
+
+              {/* The app icon at Home Screen size while it is selected, above
+                  the zoom pill. Hidden below md, where that corner holds the
+                  properties button. */}
+              {activeIconBoard && !appIconLiveHidden && !isAppIconOpen && activity === 'editor' && (
+                <div className="absolute bottom-16 right-4 z-40 hidden md:block">
+                  <AppIconLiveCard
+                    board={activeIconBoard}
+                    onOpenStudio={() => openAppIcon(activeIconBoard.id)}
+                    onClose={() => setAppIconLiveHidden(true)}
+                  />
+                </div>
+              )}
 
               {/* MCP server status (desktop only; renders nothing on the web) */}
               {/* Floating bar (bottom-RIGHT of canvas): the zoom control, with
@@ -12018,9 +13601,10 @@ const generateRandomProjectName = (): string => {
                           </Button>
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end" className="w-72">
-                          {/* The way to the agent for a project that is already
-                              open, without starting a new one from the dialog. */}
-                          {claudeAgentState.available && !claudeAgentState.panelEnabled && (
+                          {/* The Agent tab on a chat with that CLI: the empty
+                              chat switches to it, a chat with messages makes way
+                              for a new one. */}
+                          {agentEnabled && (
                             <>
                               <DropdownMenuItem
                                 className="gap-2"
@@ -12028,7 +13612,6 @@ const generateRandomProjectName = (): string => {
                                   if (!claudeAgent.setChatAgent('claude-code')) {
                                     void claudeAgent.newChat(undefined, { agent: 'claude-code' });
                                   }
-                                  claudeAgent.setPanelEnabled(true);
                                   revealDockTab('agent');
                                 }}
                               >
@@ -12041,7 +13624,6 @@ const generateRandomProjectName = (): string => {
                                   if (!claudeAgent.setChatAgent('codex')) {
                                     void claudeAgent.newChat(undefined, { agent: 'codex' });
                                   }
-                                  claudeAgent.setPanelEnabled(true);
                                   revealDockTab('agent');
                                 }}
                               >
@@ -12219,6 +13801,24 @@ const generateRandomProjectName = (): string => {
             />
           )}
 
+          <AppIconStudioDialog
+            isOpen={isAppIconOpen}
+            onOpenChange={setIsAppIconOpen}
+            artboards={artboards}
+            projectName={currentProjectName}
+            projectKey={activeProjectId}
+            boardId={appIconBoardId}
+            onAddIcon={handleAddIconBoard}
+            onUpdateIcon={handleUpdateIconBoard}
+            onRenameApp={handleRenameIconApp}
+            onEditOnCanvas={handleEditIconOnCanvas}
+            captureLayers={captureIconLayersStable}
+            onSaveToFolder={isDesktopApp ? saveIconFolder : undefined}
+            onSaveZip={isDesktopApp ? saveIconZip : undefined}
+            onPickProject={isDesktopApp ? scanIconProject : undefined}
+            onWriteProject={isDesktopApp ? writeIconProject : undefined}
+          />
+
           <CreativeAssetsDialog
             isOpen={isCreativeDialogOpen}
             onOpenChange={(open) => {
@@ -12273,11 +13873,28 @@ const generateRandomProjectName = (): string => {
               artboardCount={artboards.length - appPreviewBoardCount}
               appPreviewBoardCount={appPreviewBoardCount}
               creativeBoardCount={creativeBoards(artboards).length}
+              iconBoardCount={iconBoards(artboards).length}
               defaultCurrentArtboardOnly={exportScopedToArtboard}
               artboards={artboards}
               activeLocale={activeLocale}
+              deviceSetFormats={projectSetFormats(artboards)}
             />
           )}
+
+          <EveryDeviceDialog
+            open={isEveryDeviceOpen}
+            onOpenChange={setIsEveryDeviceOpen}
+            artboards={artboards}
+            activeLocale={activeLocale}
+            canvasToken={() => canvasSerialRef.current}
+            onCommit={handleEveryDeviceCommit}
+            onOpenAsProject={handleOpenDeviceSetAsProject}
+            onExport={() => {
+              setIsEveryDeviceOpen(false);
+              setExportScopedToArtboard(false);
+              setIsExportDialogOpen(true);
+            }}
+          />
 
           <ExportProgressDialog
             progress={pngProgress}
@@ -12300,14 +13917,24 @@ const generateRandomProjectName = (): string => {
             activeLocale={activeLocale}
             onCapture={handlePublishCapture}
             onCaptureVideos={handlePublishCaptureVideos}
+            projectId={activeProjectId}
+            projectName={currentProjectName}
+            onOpenGrowth={() => {
+              setIsPublishDialogOpen(false);
+              showGrowth('overview');
+            }}
           />
 
           <LanguageManagerDialog
             open={isLanguageManagerOpen}
-            onOpenChange={setIsLanguageManagerOpen}
+            onOpenChange={(open) => {
+              setIsLanguageManagerOpen(open);
+              if (!open) setLanguagePreselect(undefined);
+            }}
             artboards={artboards}
             translationAvailable={translationAvailable}
             onApply={(next, opts) => void handleApplyLanguages(next, opts)}
+            preselect={languagePreselect}
           />
 
           <TranslationTableDialog
@@ -12318,9 +13945,9 @@ const generateRandomProjectName = (): string => {
             initialLocale={translationTableLocale}
             initialFilter={translationTableFilter}
             onSave={handleSaveTranslations}
-            // Deliberately does NOT commit: the dialog adopts the result as its
-            // new snapshot and it lands with everything else on Save.
-            onMachineTranslate={(locale, only) => runLocaleTranslation(locale, only)}
+            // Deliberately does NOT commit: the dialog shows the run and keeps
+            // its strings, and they go in with everything else on Save.
+            onMachineTranslate={runTableTranslation}
           />
 
           <SettingsDialog
@@ -12467,6 +14094,9 @@ const generateRandomProjectName = (): string => {
               setIsTranslateDialogOpen(false);
               handleOpenTranslations('all');
             }}
+            ownAiLabel={
+              translationEngine && isOwnEngine(translationEngine.engine) ? translationEngine.label : undefined
+            }
             onTranslate={handleTranslateRequest}
           />
 
@@ -12515,6 +14145,136 @@ const generateRandomProjectName = (): string => {
           </Dialog>
         </SidebarInset>
       </SidebarProvider>
+      </div>
+      {growthMounted && (
+        <div className={cn('fixed inset-0 z-30', BAR_INSET.left, activity !== 'growth' && 'hidden')}>
+          <GrowthWorkspace
+            active={activity === 'growth'}
+            request={growthRequest}
+            // The language on screen, as the canvas and the store preview show the project.
+            openProject={() => ({
+              name: projectNameRef.current,
+              artboards: projectArtboards(artboardsRef.current, activeLocaleRef.current),
+              language: activeLocaleRef.current,
+            })}
+            onPublish={() => {
+              setActivity('editor');
+              setIsPublishDialogOpen(true);
+            }}
+            onLocalize={(storeLocales) => {
+              // App Store Connect's codes, or Google Play's (ja-JP, iw-IL) for an app there.
+              const codes = storeLocales
+                .map((storeLocale) => localeForAppleLocale(storeLocale) ?? localeForPlayLanguage(storeLocale))
+                .filter((code): code is string => !!code);
+              if (artboards.length === 0) {
+                toast({ title: 'Open a project first', description: 'The screenshots to translate live in a project.' });
+                return;
+              }
+              setActivity('editor');
+              setLanguagePreselect(codes);
+              setIsLanguageManagerOpen(true);
+            }}
+            // A tab window keeps out of the coding agents (isSecondaryWindow),
+            // though Growth's own AI buttons work in every editor window.
+            agentUnavailable={isSecondaryWindow ? 'The agent only works in the main window' : undefined}
+            onAskAgent={
+              claudeAgentState.available && !isSecondaryWindow
+                ? (question) => {
+                    setActivity('editor');
+                    const { session, chat } = claudeAgentState;
+                    if (session.status === 'working' || session.status === 'starting') {
+                      revealDockTab('agent');
+                      toast({ title: 'The agent is busy', description: 'Wait for it to finish, or stop it in the Agent tab, then ask again.' });
+                      return;
+                    }
+                    track('growth_ask_agent');
+                    void (async () => {
+                      // A question about the numbers starts a chat of its own
+                      // rather than landing in the middle of a design chat.
+                      if (session.items.length > 0) await claudeAgent.newChat(undefined, { agent: chat.agent });
+                      revealDockTab('agent');
+                      if (isMobileViewport) setIsMobileDockOpen(true);
+                      await claudeAgent.send({
+                        // The store tools read the app Growth shows, a Google Play app too.
+                        text: `${question}\n\nRead the numbers of the app open in Growth with the store tools first (get_store_overview, then the others as needed).`,
+                      });
+                    })().catch((error) =>
+                      toast({
+                        title: 'The agent could not take the question',
+                        description: error instanceof Error ? error.message : 'Try again in the Agent tab.',
+                      })
+                    );
+                  }
+                : undefined
+            }
+            onOpenProject={(projectId) => {
+              void db.projects.get(projectId).then((project) => {
+                if (!project) {
+                  toast({ title: 'That project is no longer on this device', description: 'It may have been deleted since the upload.' });
+                  return;
+                }
+                // The way a tab click opens it, live session question included.
+                setActivity('editor');
+                handleActivateTab(projectId);
+              });
+            }}
+          />
+        </div>
+      )}
+      {captureMounted && (
+        <div className={cn('fixed inset-0 z-30', BAR_INSET.left, activity !== 'capture' && 'hidden')}>
+          <CaptureWorkspace
+            active={activity === 'capture'}
+            artboards={artboards}
+            canvasLocale={activeLocale}
+            request={captureRequest}
+            getProjectId={() => activeProjectIdRef.current}
+            onPlaceShots={handleCapturePlaceShots}
+            onPlaceClip={handleCapturePlaceClip}
+            onSetScreen={handleSetCaptureScreen}
+            onOpenLanguages={() => {
+              setActivity('editor');
+              setIsLanguageManagerOpen(true);
+            }}
+            onBackToEditor={() => setActivity('editor')}
+          />
+        </div>
+      )}
+      {cutoutMounted && (
+        <div className={cn('fixed inset-0 z-30', BAR_INSET.left, activity !== 'cutout' && 'hidden')}>
+          <CutoutWorkspace
+            flushRef={cutoutFlushRef}
+            active={activity === 'cutout'}
+            request={cutoutRequest}
+            onPlace={handlePlaceLibraryImage}
+            onOpenAccount={() => openAccountDialog('Sign in to back up your pictures to your Google Drive or GitHub.', 'storage')}
+            onBackToEditor={() => setActivity('editor')}
+            agentUnavailable={isSecondaryWindow ? 'The agent only works in the main window' : undefined}
+            onAskAgent={claudeAgentState.available && !isSecondaryWindow ? handleAskAgentAboutPicture : undefined}
+          />
+        </div>
+      )}
+      {complianceMounted && (
+        <div className={cn('fixed inset-0 z-30', BAR_INSET.left, activity !== 'compliance' && 'hidden')}>
+          <StoreComplianceWorkspace active={activity === 'compliance'} readProject={readProjectForCompliance} />
+        </div>
+      )}
+      {seoMounted && (
+        <div className={cn('fixed inset-0 z-30', BAR_INSET.left, activity !== 'seo' && 'hidden')}>
+          <LazySeoWorkspace active={activity === 'seo'} readProject={readProjectForCompliance} onSetUpGoogle={setUpGoogleForSeo} />
+        </div>
+      )}
+      {websiteMounted && (
+        <div className={cn('fixed inset-0 z-30', BAR_INSET.left, activity !== 'website' && 'hidden')}>
+          <WebsiteWorkspace
+            active={activity === 'website'}
+            project={websiteProject}
+            captureBoards={captureForWebsite}
+            onBackToEditor={websiteBackToEditor}
+          />
+        </div>
+      )}
+      </div>
     </>
   );
 }

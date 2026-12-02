@@ -87,30 +87,73 @@ const IN_REVIEW_STATES = new Set(['WAITING_FOR_REVIEW', 'IN_REVIEW', 'PENDING_AP
 
 // --- transport --------------------------------------------------------------
 
+/**
+ * How far this computer's clock runs ahead of Apple's, in milliseconds (behind
+ * when negative), from the Date header on Apple's answers.
+ *
+ * App Store Connect refuses a token dated more than about two minutes ahead of
+ * its own clock, and one that expires more than 20 minutes after it (measured
+ * in November 2026). A PC whose clock has drifted would then get "check your
+ * key" for a key that is fine, so tokens are dated by Apple's clock once one
+ * answer has shown it.
+ *
+ * It only moves when an answer puts it ten seconds or more from where it is:
+ * each answer measures it a little differently (network time, whole seconds in
+ * the header), every change mints a new token, and a few seconds either way
+ * are well inside what Apple accepts.
+ */
+let appleClockLead = 0;
+
+/** Learn Apple's clock from an App Store Connect response. Every one carries a Date header. */
+export function noteAppleClock(response: Pick<Response, 'headers'>, receivedAt = Date.now()): void {
+  const header = response.headers?.get?.('date');
+  const server = header ? Date.parse(header) : NaN;
+  if (Number.isNaN(server)) return;
+  // The header has whole seconds, so it is half a second early on average.
+  const measured = receivedAt - (server + 500);
+  if (Math.abs(measured - appleClockLead) >= 10_000) appleClockLead = measured;
+}
+
+/** Apple's time as last seen, in milliseconds. */
+export function appleNow(): number {
+  return Date.now() - appleClockLead;
+}
+
 interface TokenCacheEntry {
   token: string;
   expiresAt: number;
+  /** The clock lead the token was dated with. */
+  lead: number;
 }
 const tokenCache = new Map<string, TokenCacheEntry>();
 
-async function bearerToken(credentials: AppStoreCredentials): Promise<string> {
+/**
+ * A cached bearer token for the key. Exported for the growth feature
+ * (src/lib/growth/asc.ts), which reads with the same key and should not mint a
+ * second token for it.
+ */
+export async function bearerToken(credentials: AppStoreCredentials): Promise<string> {
   const cacheKey = `${credentials.issuerId}:${credentials.keyId}`;
   const cached = tokenCache.get(cacheKey);
-  // Re-mint a minute early so a slow upload never runs past expiry mid-flight.
-  if (cached && cached.expiresAt - 60_000 > Date.now()) return cached.token;
+  // Re-mint a minute early so a slow upload never runs past expiry mid-flight,
+  // and as soon as Apple's clock turns out to differ from the one the token
+  // was dated with.
+  if (cached && cached.expiresAt - 60_000 > Date.now() && cached.lead === appleClockLead) return cached.token;
 
   if (!credentials.issuerId.trim() || !credentials.keyId.trim() || !credentials.privateKey.trim()) {
     throw new StoreAuthError('Add your issuer id, key id and .p8 private key first.');
   }
 
   const lifetimeSeconds = 900;
+  const lead = appleClockLead;
   const token = await createAppStoreConnectJwt({
     issuerId: credentials.issuerId.trim(),
     keyId: credentials.keyId.trim(),
     privateKeyPem: credentials.privateKey,
     lifetimeSeconds,
+    now: Date.now() - lead,
   });
-  tokenCache.set(cacheKey, { token, expiresAt: Date.now() + lifetimeSeconds * 1000 });
+  tokenCache.set(cacheKey, { token, expiresAt: Date.now() + lifetimeSeconds * 1000, lead });
   return token;
 }
 
@@ -131,7 +174,7 @@ interface JsonApiCollection<A> {
 }
 
 /** Apple explains failures well, so the detail is surfaced verbatim. */
-function describeApiError(status: number, body: string): string {
+export function describeApiError(status: number, body: string): string {
   try {
     const parsed = JSON.parse(body) as {
       errors?: Array<{ title?: string; detail?: string; code?: string }>;
@@ -154,15 +197,28 @@ async function apiRequest<T>(
   init: { method?: string; body?: unknown } = {}
 ): Promise<T> {
   const doFetch = await bridgeFetch();
-  const token = await bearerToken(credentials);
-  const response = await doFetch(path.startsWith('http') ? path : `${API_BASE}${path}`, {
-    method: init.method ?? 'GET',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      ...(init.body ? { 'Content-Type': 'application/json' } : {}),
-    },
-    body: init.body ? JSON.stringify(init.body) : undefined,
-  });
+  const attempt = async () => {
+    const answer = await doFetch(path.startsWith('http') ? path : `${API_BASE}${path}`, {
+      method: init.method ?? 'GET',
+      headers: {
+        Authorization: `Bearer ${await bearerToken(credentials)}`,
+        ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: init.body ? JSON.stringify(init.body) : undefined,
+    });
+    noteAppleClock(answer);
+    return answer;
+  };
+  let response = await attempt();
+  if (response.status === 401) {
+    // Apple refused the token, so nothing was done and asking again is safe.
+    // The new token is dated by the clock this answer just showed, and Apple
+    // also refuses a good token now and then.
+    await response.body?.cancel().catch(() => undefined);
+    forgetAppStoreToken(credentials);
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    response = await attempt();
+  }
 
   const text = await response.text();
   if (response.status === 401 || response.status === 403) {
@@ -1055,6 +1111,43 @@ export interface AppStoreBatchUploadOptions {
   appId?: string;
 }
 
+/** One language of a run as it goes up: its screenshots and previews, by the set each lands in. */
+export interface PlannedAppStoreSet {
+  set: AppStoreLocaleUpload;
+  /** Screenshots by display type. */
+  groups: Map<string, PublishImage[]>;
+  /** App Previews by preview type. */
+  previewGroups: Map<string, PublishVideo[]>;
+}
+
+/**
+ * What a run would send, worked out with nothing sent: each language's files
+ * matched to the sets they go in, a warning for each file no set takes, and a
+ * throw when nothing is left. The upload goes through here, and `osg upload
+ * --dry-run` stops here, so the two agree.
+ */
+export function planAppStoreUpload(options: AppStoreBatchUploadOptions, warnings: string[]): PlannedAppStoreSet[] {
+  const planned: PlannedAppStoreSet[] = [];
+  for (const set of options.sets) {
+    const groups = groupByDisplayType(set.images, warnings);
+    const previewGroups = groupByPreviewType(set.videos ?? [], options.platform, warnings);
+    if (groups.size === 0 && previewGroups.size === 0) {
+      warnings.push(
+        `${set.label ?? 'One language'} had nothing the App Store accepts at these sizes, so it was skipped.`
+      );
+      continue;
+    }
+    planned.push({ set, groups, previewGroups });
+  }
+
+  if (planned.length === 0) {
+    throw new StoreRejectedError(
+      warnings[0] ?? 'None of these artboards are an App Store screenshot or App Preview size.'
+    );
+  }
+  return planned;
+}
+
 /**
  * Upload every language in one run.
  *
@@ -1079,28 +1172,7 @@ export async function uploadAppStoreScreenshotsForLocales(
 
   onProgress?.({ stage: 'preparing', message: 'Matching files to App Store sizes' });
 
-  const planned: Array<{
-    set: AppStoreLocaleUpload;
-    groups: Map<string, PublishImage[]>;
-    previewGroups: Map<string, PublishVideo[]>;
-  }> = [];
-  for (const set of options.sets) {
-    const groups = groupByDisplayType(set.images, warnings);
-    const previewGroups = groupByPreviewType(set.videos ?? [], options.platform, warnings);
-    if (groups.size === 0 && previewGroups.size === 0) {
-      warnings.push(
-        `${set.label ?? 'One language'} had nothing the App Store accepts at these sizes, so it was skipped.`
-      );
-      continue;
-    }
-    planned.push({ set, groups, previewGroups });
-  }
-
-  if (planned.length === 0) {
-    throw new StoreRejectedError(
-      warnings[0] ?? 'None of these artboards are an App Store screenshot or App Preview size.'
-    );
-  }
+  const planned = planAppStoreUpload(options, warnings);
 
   const countIn = (groups: Map<string, unknown[]>) =>
     Array.from(groups.values()).reduce((sum, list) => sum + list.length, 0);

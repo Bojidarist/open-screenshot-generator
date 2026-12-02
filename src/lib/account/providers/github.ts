@@ -32,17 +32,23 @@ import {
   AccountAuthError,
   AccountBlockedError,
   AccountCancelledError,
+  StorageBusyError,
+  whenNotBusy,
   type AccountSaveOptions,
   type Account,
   type AccountSession,
   type CloudProvider,
   type CloudProjectSummary,
+  type LibraryRemote,
   type ProgressFn,
   type ProjectBundle,
   type ProjectManifest,
+  type RemoteLibraryList,
+  type RemoteLibraryState,
   type SignInOptions,
 } from '../types';
-import { bridgeFetch, formEncode, randomState, requestJson, throwIfSignInCancelled } from '../transport';
+import { deviceOfListFile, FENCE_TEXT, LEGACY_DEVICE, LEGACY_LIST, listFileName, readListFile } from '../libraryFiles';
+import { bridgeFetch, formEncode, randomState, requestJson, throwConnectionFailure, throwIfSignInCancelled } from '../transport';
 import {
   base64ToBlob,
   blobToBase64,
@@ -142,6 +148,8 @@ async function githubJson<T>(
     if (/HTTP 404/.test(message)) {
       throw new Error('That gist no longer exists, or the token cannot see it (needs gist access).');
     }
+    // "Gist cannot be updated": another change to the same gist is under way.
+    if (/HTTP 409/.test(message)) throw new StorageBusyError();
     throw error;
   }
 }
@@ -172,6 +180,17 @@ export function hasGithubLogin(): boolean {
   return !!OAUTH_PROXY;
 }
 
+/**
+ * The scopes a sign-in asks GitHub for: always `gist`, which saving projects
+ * needs, and whichever extra ones the caller names. Only scopes from this
+ * list are passed on, and the sign-in Worker checks the same list.
+ */
+const EXTRA_SCOPES = new Set(['public_repo']);
+
+export function githubScope(extra: string[] = []): string {
+  return ['gist', ...extra.filter((scope) => EXTRA_SCOPES.has(scope))].join(' ');
+}
+
 function encodeState(payload: { n: string; o: string }): string {
   return btoa(JSON.stringify(payload)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
@@ -190,7 +209,7 @@ function signInWebPopup(options: SignInOptions = {}): Promise<AccountSession> {
     const proxyOrigin = new URL(OAUTH_PROXY).origin;
 
     const opened = window.open(
-      `${OAUTH_PROXY}/start?state=${encodeURIComponent(state)}`,
+      `${OAUTH_PROXY}/start?state=${encodeURIComponent(state)}&scope=${encodeURIComponent(githubScope(options.scopes))}`,
       'abs-github-signin',
       'width=620,height=780,menubar=no,toolbar=no'
     );
@@ -295,7 +314,7 @@ async function signInDesktop(options: SignInOptions = {}): Promise<AccountSessio
     signal: options.signal,
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-    body: formEncode({ client_id: CLIENT_ID, scope: 'gist' }),
+    body: formEncode({ client_id: CLIENT_ID, scope: githubScope(options.scopes) }),
   });
 
   throwIfSignInCancelled(options.signal);
@@ -434,9 +453,9 @@ async function readGistFile(file: GistFile): Promise<string> {
   const doFetch = await bridgeFetch();
   // Same reason requestJson sets it: a raw gist URL is served cacheable, and a
   // stale one here means opening the document as it was, not as it is.
-  const response = await doFetch(file.raw_url, { cache: 'no-store' });
+  const response = await doFetch(file.raw_url, { cache: 'no-store' }).catch(throwConnectionFailure(file.raw_url));
   if (!response.ok) throw new Error(`Could not read the gist contents (HTTP ${response.status}).`);
-  return response.text();
+  return response.text().catch(throwConnectionFailure(file.raw_url));
 }
 
 // --- provider ---------------------------------------------------------------
@@ -773,5 +792,218 @@ export const githubProvider: CloudProvider = {
 
   async deleteProject(session: AccountSession, remoteId: string): Promise<void> {
     await githubJson(session, `/gists/${remoteId}`, { method: 'DELETE' });
+  },
+};
+
+// --- the user's pictures ------------------------------------------------------
+//
+// One secret gist for every picture, apart from the projects' gists. Its tag
+// is not DESCRIPTION_TAG and does not contain it, so no build lists it as a
+// project. Only the finished pictures travel: a gist holds 300 files of at most
+// 7.5 MB each once base64 is paid for, and the photos and masks would take two
+// more files a picture. A cut restored from a gist can still be erased with the
+// brush, from its own transparency. Beside them, each computer's list of the
+// pictures and library.json (src/lib/account/libraryFiles.ts), which count
+// against the 300 files as well.
+
+const LIBRARY_TAG = '[open-screenshot-generator-images]';
+const LIBRARY_DESCRIPTION = `Open Screenshot Generator images ${LIBRARY_TAG}`;
+/** Base64 sent per request, kept well under what GitHub takes in one body. */
+const LIBRARY_BATCH_BYTES = 6 * 1024 * 1024;
+
+async function libraryGist(session: AccountSession): Promise<Gist | null> {
+  const found = (await listOwnGists(session)).find((gist) => gist.description?.includes(LIBRARY_TAG));
+  return found ? githubJson<Gist>(session, `/gists/${found.id}`) : null;
+}
+
+/** The pictures' gist as the library sees it: the files by media id, and the lists, read. */
+async function stateOf(gist: Gist): Promise<RemoteLibraryState> {
+  const files = new Map<string, unknown>();
+  const mediaIds = new Set<string>();
+  const lists: RemoteLibraryList[] = [];
+  const unreadable: string[] = [];
+  let fenced = false;
+  for (const [name, file] of Object.entries(gist.files ?? {})) {
+    const id = mediaIdFromFileName(name);
+    if (id) {
+      mediaIds.add(id);
+      files.set(id, file);
+      continue;
+    }
+    if (name !== LEGACY_LIST && !deviceOfListFile(name)) continue;
+    files.set(name, file);
+    const read = readListFile(name, await readGistFile(file));
+    if (read.kind === 'list') lists.push(read.list);
+    else if (read.kind === 'fence') fenced = true;
+    else unreadable.push(name);
+  }
+  return { lists, fenced, unreadable, mediaIds, handle: gist.id, files };
+}
+
+/** One change to the pictures' gist, a moment later while another computer's change is under way. */
+function patchGist(session: AccountSession, handle: string, files: Record<string, { content: string } | null>): Promise<Gist> {
+  const body = JSON.stringify({ files });
+  return whenNotBusy(() => githubJson<Gist>(session, `/gists/${handle}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body }));
+}
+
+export const githubLibrary: LibraryRemote = {
+  keepsSources: false,
+
+  async read(session) {
+    const gist = await libraryGist(session);
+    if (!gist) return { lists: [], fenced: false, unreadable: [], mediaIds: new Set(), handle: null, files: new Map() };
+    return stateOf(gist);
+  },
+
+  async refresh(session, state) {
+    return state.handle ? stateOf(await githubJson<Gist>(session, `/gists/${state.handle}`)) : githubLibrary.read(session);
+  },
+
+  async upload(session, state, files, options = {}) {
+    const { onProgress, kept, device } = options;
+    const todo = files.filter((file) => !state.mediaIds.has(file.mediaId));
+    const tooBig = todo.find((file) => file.blob.size > MAX_GIST_RAW_BYTES);
+    if (tooBig) {
+      throw new AccountBlockedError(
+        `One picture is ${formatBytes(tooBig.blob.size)}, over the ${formatBytes(MAX_GIST_RAW_BYTES)} a gist holds in one file. Back up to Google Drive instead`
+      );
+    }
+    // Counted as the gist will be once the sync is done: a changed picture's
+    // new file in, its old one out. Counting both would refuse a change to
+    // any picture once the gist is full. library.json and each computer's
+    // list take a file each, this computer's included.
+    const lists = new Set([...state.files.keys()].filter((name) => deviceOfListFile(name)));
+    if (device) lists.add(listFileName(device));
+    const room = MAX_GIST_FILES - 1 - Math.max(1, lists.size);
+    const after = new Set(kept ? [...state.mediaIds].filter((id) => kept.has(id)) : state.mediaIds);
+    for (const file of todo) after.add(file.mediaId);
+    if (todo.length && after.size > room) {
+      throw new AccountBlockedError(`A gist holds ${room} pictures. Back up to Google Drive to keep more`);
+    }
+    let handle = state.handle;
+    let { fenced } = state;
+    if (!handle) {
+      // A new gist has no list from before to keep, so library.json starts
+      // as the note: a build from before that finds the gist stops at it.
+      const created = await githubJson<Gist>(session, '/gists', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ description: LIBRARY_DESCRIPTION, public: false, files: { [LEGACY_LIST]: { content: FENCE_TEXT } } }),
+      });
+      handle = created.id;
+      fenced = true;
+    }
+    const mediaIds = new Set(state.mediaIds);
+    let batch: Record<string, { content: string }> = {};
+    let batchBytes = 0;
+    let sent = 0;
+    const flush = async () => {
+      if (!Object.keys(batch).length) return;
+      // Another computer backing up the same gist this moment: its change
+      // takes a second or two, and the same files go again after it.
+      await patchGist(session, handle as string, batch);
+      batch = {};
+      batchBytes = 0;
+    };
+    for (const file of todo) {
+      const content = await blobToBase64(file.blob);
+      if (batchBytes + content.length > LIBRARY_BATCH_BYTES) await flush();
+      batch[mediaFileName(file.mediaId)] = { content };
+      batchBytes += content.length;
+      mediaIds.add(file.mediaId);
+      sent += 1;
+      onProgress?.(`Sending picture ${sent} of ${todo.length}`, sent / (todo.length + 1));
+    }
+    await flush();
+    if (!todo.length && handle === state.handle) return state;
+    // The file list again, so a download right after finds the new files.
+    const fresh = await stateOf(await githubJson<Gist>(session, `/gists/${handle}`));
+    return { ...fresh, fenced: fresh.fenced || fenced, mediaIds: new Set([...mediaIds, ...fresh.mediaIds]) };
+  },
+
+  async writeList(session, state, list, options = {}) {
+    if (!state.handle) throw new Error('The pictures gist is missing');
+    const name = listFileName(list.device);
+    // One change, so the note never takes library.json's place before the
+    // list that took in its pictures is there.
+    const fence = !!options.fence && !state.fenced;
+    const written = await patchGist(session, state.handle, {
+      [name]: { content: JSON.stringify(list) },
+      ...(fence ? { [LEGACY_LIST]: { content: FENCE_TEXT } } : {}),
+    });
+    const files = new Map(state.files);
+    const file = written?.files?.[name];
+    if (file) files.set(name, file);
+    const fenced = state.fenced || fence;
+    const lists = [...state.lists.filter((other) => other.device !== list.device && !(fenced && other.device === LEGACY_DEVICE)), list];
+    return { ...state, lists, fenced, files };
+  },
+
+  async download(_session, state, mediaId, mimeType) {
+    const file = state.files.get(mediaId) as GistFile | undefined;
+    if (!file) throw new Error('A picture is missing from the gist');
+    return base64ToBlob(await readGistFile(file), mimeType || 'image/png');
+  },
+
+  async remove(session, state, mediaIds) {
+    if (!state.handle || mediaIds.length === 0) return [];
+    const files: Record<string, null> = {};
+    for (const id of mediaIds) files[mediaFileName(id)] = null;
+    // One request takes them all out, so when it fails they are all still there.
+    try {
+      await patchGist(session, state.handle, files);
+      return [];
+    } catch (error) {
+      if (error instanceof AccountAuthError) throw error;
+      console.error('Taking pictures out of the gist failed', error);
+      return mediaIds;
+    }
+  },
+
+  async restore(session, from, mediaIds) {
+    if (!from.handle || mediaIds.length === 0) return [];
+    const left: string[] = [];
+    let batch: Record<string, { content: string }> = {};
+    let ids: string[] = [];
+    let batchBytes = 0;
+    const flush = async () => {
+      if (!ids.length) return;
+      try {
+        await patchGist(session, from.handle as string, batch);
+      } catch (error) {
+        if (error instanceof AccountAuthError) throw error;
+        console.error('Putting pictures back into the gist failed', error);
+        left.push(...ids);
+      }
+      batch = {};
+      ids = [];
+      batchBytes = 0;
+    };
+    for (const mediaId of mediaIds) {
+      // The file as `from` read it: its text came with the gist, or its raw
+      // address names that version of the gist, which GitHub keeps.
+      const file = from.files.get(mediaId) as GistFile | undefined;
+      let content: string;
+      try {
+        if (!file) throw new Error('Not read before');
+        content = await readGistFile(file);
+      } catch (error) {
+        if (error instanceof AccountAuthError) throw error;
+        console.error('Reading a picture taken out of the gist failed', mediaId, error);
+        left.push(mediaId);
+        continue;
+      }
+      if (batchBytes + content.length > LIBRARY_BATCH_BYTES) await flush();
+      batch[mediaFileName(mediaId)] = { content };
+      ids.push(mediaId);
+      batchBytes += content.length;
+    }
+    await flush();
+    return left;
+  },
+
+  async dropLists(session, state, devices) {
+    if (!state.handle || devices.length === 0) return;
+    await patchGist(session, state.handle, Object.fromEntries(devices.map((device) => [listFileName(device), null])));
   },
 };
